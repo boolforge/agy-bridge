@@ -268,7 +268,10 @@ generate_prompt() {
   fi
 
   cat <<EOF
-You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` (lightweight MCP Gateway + Magisk Root Shell + Shizuku + Thorium Browser + ADB + SSH).
+You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` (417 KB native Rust \`agy-bridged\` v2.0, ~3.5 MB RSS, OOM-protected \`-1000\`, Magisk Root Shell, Shizuku, Thorium Browser, ADB & SSH).
+
+- **Last Verified (UTC)**: \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`
+- **Source Code Repository**: \`https://github.com/boolforge/agy-bridge\` (public, zero secrets; contains \`rust/src/main.rs\`, \`gateway.mjs\`, \`bin/agy-bridge\`)
 
 ### 1. All Connection URLs & Credentials
 - **Tailscale MagicDNS URL (primary, permanent)**: \`${ts_dns_url:-not active}\`
@@ -279,8 +282,8 @@ You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` 
 - **DuckDNS Domain**: \`${duck_domain:-not configured}\`
 - **DuckDNS Update Token**: \`${duck_token:-not configured}\`
 - **LAN IP**: \`${lan_ip:-not active}\`
-- **MCP / HTTP / CDP Auth Token**: \`$token\`
-  - Header: \`Authorization: Bearer $token\` (or \`X-API-Key: $token\`)
+- **Unified MCP / HTTP / CDP Auth Token**: \`$token\`
+  - Header (preferred): \`Authorization: Bearer $token\` (or \`X-API-Key: $token\`)
   - Query param (SSE / WebSocket / CDP): \`?token=$token\`
 - **SSH User**: \`$user_name\` | **SSH Port**: \`$SSH_PORT\` | **Authorized Keys**: \`$SSH_DIR/authorized_keys\`
 - **ADB over TCP**: \`${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT\`
@@ -300,41 +303,43 @@ You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` 
    adb connect ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT
    adb -s ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT shell su -c "id"
    \`\`\`
-3. **Via SSH over Tailscale** (add your pubkey via \`agy-bridge add-key "<pubkey>"\`):
+3. **Via SSH over Tailscale** (user \`$user_name\`, port \`$SSH_PORT\`):
    \`\`\`bash
-   ssh -p $SSH_PORT $user_name@${ts_ip:-${lan_ip:-<DEVICE_IP>}} "su -c 'id'"
+   ssh -i agent_id_ed25519 -p $SSH_PORT -o StrictHostKeyChecking=no $user_name@${ts_dns:-${ts_ip:-${lan_ip:-<DEVICE_IP>}}} "su -c 'id'"
    \`\`\`
+   $(if [ -f "$BRIDGE_DIR/agent_id_ed25519" ]; then printf "\n   **SSH Private Key (\`agent_id_ed25519\`, \`chmod 600\`)**:\n   \`\`\`\n%s\n   \`\`\`\n" "$(cat "$BRIDGE_DIR/agent_id_ed25519")"; fi)
 4. **Via Shizuku (\`uid=2000\`, no root needed)**:
    Run \`rish -c "<command>"\` inside \`shell_exec\`, ADB, or SSH.
 
 ### 3. MCP Servers & Thorium CDP
-All work on BOTH \`${ts_url:-$base_url}\` (Tailscale) and \`${tunnel_url:-$base_url}\` (Cloudflare HTTPS):
-- **Device MCP** (\`shell_exec\` w/ \`as_root\`, \`read_file\`, \`write_file\`, \`list_dir\`):
+All work on BOTH \`${ts_dns_url:-${ts_url:-$base_url}}\` (Tailscale) and \`${tunnel_url:-$base_url}\` (Cloudflare HTTPS):
+- **Device MCP** (\`shell_exec\` w/ \`as_root\` & \`as_shizuku\`, \`read_file\`, \`write_file\`, \`list_dir\`, \`device_stats\`):
   - Streamable HTTP: \`POST $base_url/mcp/device\`
-  - Legacy SSE: \`GET $base_url/sse/device?token=$token\`
 - **Thorium DevTools MCP** (browser automation, DOM, screenshots, network, console, extensions):
-  - \`POST $base_url/mcp/thorium-devtools\` | \`GET $base_url/sse/thorium-devtools?token=$token\`
+  - \`POST $base_url/mcp/thorium-devtools\`
 - **Thorium Superpowers MCP** (tabs, page extraction, cookies, raw CDP):
-  - \`POST $base_url/mcp/thorium-superpowers\` | \`GET $base_url/sse/thorium-superpowers?token=$token\`
-- **Direct Thorium CDP (HTTP + WebSocket)**:
+  - \`POST $base_url/mcp/thorium-superpowers\`
+- **Direct Thorium CDP (HTTP + WebSocket, auto-heals if down)**:
   - \`$base_url/cdp/json/version?token=$token\`
 
-### 4. Resilience & Android Rules
-- Check \`GET $base_url/health\` first (no auth). If unreachable, switch between Tailscale (\`${ts_url:-none}\`) and Cloudflare Tunnel (\`${tunnel_url:-none}\`), or fetch the latest locator JSON from Gist \`${gist_id:-none}\`.
-- On \`/storage/emulated/0\`, always invoke scripts explicitly (\`bash script.sh\`, \`python3 script.py\`) due to Android \`noexec\`.
+### 4. Architecture, Resilience & Agent Recommendations
+- **Self-Healing Stack**: \`agy-bridged\` (Rust, 417 KB, ~3.5 MB RSS, \`oom_score_adj=-1000\`) + \`cloudflared\` (detached via \`setsid\`) + \`agy-daemon\` watchdog + Magisk \`/data/adb/service.d/99-agy-bridge.sh\` boot hook.
+- **First Step**: Always verify \`GET $base_url/health\` (no auth). If unreachable, try the alternate URL (Tailscale MagicDNS vs Cloudflare Tunnel) or fetch the latest locator JSON from Private Gist \`${gist_id:-none}\`.
+- **Recovery / Backups / Experiments**: Use \`shell_exec\` with \`"as_root": true\` for \`pm\`, \`am\`, \`input\`, \`dumpsys\`, \`logcat\`, backups, or restarting services (\`agy-bridge restart\`).
+- **Android \`noexec\` Rule**: On \`/storage/emulated/0\`, always invoke scripts explicitly (\`bash script.sh\`, \`python3 script.py\`).
+- **Security**: Never commit \`token\`, \`duckdns.env\`, \`agent_id_ed25519\`, or \`MBCONNPROMPT.md\` to GitHub.
 EOF
 }
 
 export_prompt() {
-  local out_file="/storage/emulated/0/Download/AGY_AGENT_PROMPT.md"
-  local tmp_file="$BRIDGE_DIR/AGENT_PROMPT.tmp"
+  local out_file="/storage/emulated/0/Download/MBCONNPROMPT.md"
+  local tmp_file="$BRIDGE_DIR/MBCONNPROMPT.tmp"
   generate_prompt >"$tmp_file"
-  cp "$tmp_file" "$BRIDGE_DIR/AGENT_PROMPT.md"
+  cp "$tmp_file" "$BRIDGE_DIR/MBCONNPROMPT.md"
   if [ -d "/storage/emulated/0/Download" ]; then
-    if ! cmp -s "$tmp_file" "$out_file" 2>/dev/null; then
-      cp "$tmp_file" "$out_file" 2>/dev/null || true
-      chmod 644 "$out_file" 2>/dev/null || true
-    fi
+    cp "$tmp_file" "$out_file" 2>/dev/null || true
+    chmod 644 "$out_file" 2>/dev/null || true
+    rm -f "/storage/emulated/0/Download/AGY_AGENT_PROMPT.md" 2>/dev/null || true
   fi
   rm -f "$tmp_file"
 }
@@ -350,7 +355,7 @@ case "${1:-status}" in
     ;;
   export-prompt)
     export_prompt
-    echo "[ok] Exported to /storage/emulated/0/Download/AGY_AGENT_PROMPT.md"
+    echo "[ok] Exported to /storage/emulated/0/Download/MBCONNPROMPT.md"
     ;;
   stop)
     stop_all
