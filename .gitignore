@@ -1,0 +1,7 @@
+token
+*.env
+*.log
+*.pid
+beacon.json
+tunnel_url
+beacon_gist_id

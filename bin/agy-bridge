@@ -1,0 +1,321 @@
+#!/data/user/0/com.agy/files/usr/bin/bash
+set -euo pipefail
+
+HOME_DIR="${HOME:-/data/user/0/com.agy/files}"
+PREFIX_DIR="${PREFIX:-$HOME_DIR/usr}"
+BRIDGE_DIR="$HOME_DIR/agy-bridge"
+DROPBEAR_DIR="$HOME_DIR/.dropbear"
+SSH_DIR="$HOME_DIR/.ssh"
+
+GATEWAY_PID_FILE="$BRIDGE_DIR/gateway.pid"
+DROPBEAR_PID_FILE="$BRIDGE_DIR/dropbear.pid"
+TUNNEL_PID_FILE="$BRIDGE_DIR/tunnel.pid"
+
+GATEWAY_LOG="$BRIDGE_DIR/gateway.log"
+DROPBEAR_LOG="$BRIDGE_DIR/dropbear.log"
+TUNNEL_LOG="$BRIDGE_DIR/tunnel.log"
+
+TOKEN_FILE="$BRIDGE_DIR/token"
+TUNNEL_URL_FILE="$BRIDGE_DIR/tunnel_url"
+BEACON_GIST_FILE="$BRIDGE_DIR/beacon_gist_id"
+
+SSH_PORT="${AGY_SSH_PORT:-8022}"
+MCP_PORT="${AGY_BRIDGE_PORT:-8787}"
+ADB_PORT="${AGY_ADB_PORT:-5555}"
+
+mkdir -p "$BRIDGE_DIR" "$DROPBEAR_DIR" "$SSH_DIR"
+chmod 700 "$SSH_DIR" "$DROPBEAR_DIR"
+
+get_tailscale_ip() {
+  local ip
+  ip=$(ip -4 addr show 2>/dev/null | awk '/inet 100\./ {split($2,a,"/"); print a[1]; exit}' || true)
+  if [ -z "$ip" ]; then
+    ip=$(ifconfig 2>/dev/null | awk '/inet 100\./ {print $2; exit}' || true)
+  fi
+  echo "$ip"
+}
+
+get_lan_ip() {
+  ip -4 addr show wlan0 2>/dev/null | awk '/inet / {split($2,a,"/"); print a[1]; exit}' || true
+}
+
+get_tunnel_url() {
+  [ -f "$TUNNEL_URL_FILE" ] && cat "$TUNNEL_URL_FILE" || true
+}
+
+get_token() {
+  [ -f "$TOKEN_FILE" ] && cat "$TOKEN_FILE" || true
+}
+
+is_running() {
+  local pid_file="$1"
+  [ -f "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null
+}
+
+is_port_open() {
+  local port="$1"
+  curl -sf --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1
+}
+
+ensure_dropbear_keys() {
+  if [ ! -f "$DROPBEAR_DIR/ed25519_host_key" ]; then
+    "$PREFIX_DIR/bin/dropbearkey" -t ed25519 -f "$DROPBEAR_DIR/ed25519_host_key" >/dev/null 2>&1 || return 1
+  fi
+  touch "$SSH_DIR/authorized_keys"
+  chmod 600 "$SSH_DIR/authorized_keys"
+}
+
+start_ssh() {
+  # Prefer dropbear (2MB RAM), fallback to sshd if available
+  if is_running "$DROPBEAR_PID_FILE"; then
+    echo "[ok] SSH already running (PID $(cat "$DROPBEAR_PID_FILE")) on :$SSH_PORT"
+    return 0
+  fi
+  if [ -x "$PREFIX_DIR/bin/dropbear" ] && ensure_dropbear_keys; then
+    "$PREFIX_DIR/bin/dropbear" \
+      -r "$DROPBEAR_DIR/ed25519_host_key" \
+      -p "0.0.0.0:$SSH_PORT" \
+      -P "$DROPBEAR_PID_FILE" \
+      -E >>"$DROPBEAR_LOG" 2>&1 || true
+    sleep 0.3
+    if is_running "$DROPBEAR_PID_FILE"; then
+      echo "[ok] Dropbear SSH started (PID $(cat "$DROPBEAR_PID_FILE")) on :$SSH_PORT"
+      return 0
+    fi
+  fi
+  if [ -x "$PREFIX_DIR/bin/sshd" ]; then
+    mkdir -p "$PREFIX_DIR/etc/ssh"
+    [ -f "$PREFIX_DIR/etc/ssh/ssh_host_ed25519_key" ] || "$PREFIX_DIR/bin/ssh-keygen" -t ed25519 -N "" -f "$PREFIX_DIR/etc/ssh/ssh_host_ed25519_key" >/dev/null 2>&1 || true
+    "$PREFIX_DIR/bin/sshd" -p "$SSH_PORT" -o PidFile="$DROPBEAR_PID_FILE" >/dev/null 2>&1 || true
+    sleep 0.3
+    if is_running "$DROPBEAR_PID_FILE"; then
+      echo "[ok] OpenSSH sshd started (PID $(cat "$DROPBEAR_PID_FILE")) on :$SSH_PORT"
+      return 0
+    fi
+  fi
+  echo "[warn] SSH server not started (check $DROPBEAR_LOG)"
+}
+
+start_adb_tcp() {
+  local cur_port
+  cur_port=$(getprop service.adb.tcp.port 2>/dev/null || true)
+  if [ "$cur_port" = "$ADB_PORT" ]; then
+    echo "[ok] ADB over TCP active on :$ADB_PORT"
+    return 0
+  fi
+  if [ -x /system/bin/su ]; then
+    /system/bin/su -c "setprop service.adb.tcp.port $ADB_PORT && stop adbd && start adbd" >/dev/null 2>&1 || true
+    echo "[ok] ADB over TCP enabled on :$ADB_PORT"
+  else
+    echo "[warn] su not available; could not toggle ADB TCP"
+  fi
+}
+
+start_gateway() {
+  if is_port_open "$MCP_PORT"; then
+    echo "[ok] MCP Gateway already healthy on :$MCP_PORT"
+    return 0
+  fi
+  nohup "$PREFIX_DIR/bin/node" "$BRIDGE_DIR/gateway.mjs" >>"$GATEWAY_LOG" 2>&1 &
+  echo $! >"$GATEWAY_PID_FILE"
+  sleep 0.6
+  if is_port_open "$MCP_PORT"; then
+    echo "[ok] MCP Gateway started (PID $(cat "$GATEWAY_PID_FILE")) on :$MCP_PORT"
+  else
+    echo "[err] MCP Gateway failed to start. Check $GATEWAY_LOG"
+  fi
+}
+
+start_tunnel() {
+  if ! [ -x "$PREFIX_DIR/bin/cloudflared" ]; then
+    echo "[warn] cloudflared not installed"
+    return 0
+  fi
+  if is_running "$TUNNEL_PID_FILE" && [ -s "$TUNNEL_URL_FILE" ]; then
+    echo "[ok] Cloudflare Tunnel active: $(cat "$TUNNEL_URL_FILE")"
+    return 0
+  fi
+  : >"$TUNNEL_LOG"
+  rm -f "$TUNNEL_URL_FILE"
+  nohup env GODEBUG=netdns=cgo "$PREFIX_DIR/bin/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$MCP_PORT" >>"$TUNNEL_LOG" 2>&1 &
+  echo $! >"$TUNNEL_PID_FILE"
+  local i url=""
+  for i in $(seq 1 20); do
+    url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$TUNNEL_LOG" | head -n 1 || true)
+    if [ -n "$url" ]; then
+      echo "$url" >"$TUNNEL_URL_FILE"
+      echo "[ok] Cloudflare Tunnel live: $url"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "[warn] Cloudflare Tunnel starting (URL not ready yet — check $TUNNEL_LOG)"
+}
+
+sync_beacon() {
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "[warn] gh CLI not available; skipping beacon sync"
+    return 0
+  fi
+  local ts_ip lan_ip tunnel_url tmp_json gist_id
+  ts_ip=$(get_tailscale_ip)
+  lan_ip=$(get_lan_ip)
+  tunnel_url=$(get_tunnel_url)
+  tmp_json="$BRIDGE_DIR/beacon.json"
+  cat >"$tmp_json" <<EOF
+{
+  "updated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "tunnel_url": "$tunnel_url",
+  "tailscale_ip": "$ts_ip",
+  "lan_ip": "$lan_ip",
+  "mcp_port": $MCP_PORT,
+  "ssh_port": $SSH_PORT,
+  "adb_port": $ADB_PORT,
+  "ssh_user": "$(whoami)"
+}
+EOF
+  if [ -f "$BEACON_GIST_FILE" ] && [ -s "$BEACON_GIST_FILE" ]; then
+    gist_id=$(cat "$BEACON_GIST_FILE")
+    gh gist edit "$gist_id" "$tmp_json" >/dev/null 2>&1 && echo "[ok] Beacon Gist updated ($gist_id)" || true
+  else
+    local gist_url
+    gist_url=$(gh gist create "$tmp_json" -d "agy-bridge live device locator (private)" 2>/dev/null || true)
+    if [ -n "$gist_url" ]; then
+      gist_id=$(basename "$gist_url")
+      echo "$gist_id" >"$BEACON_GIST_FILE"
+      echo "[ok] Private Beacon Gist created: $gist_url"
+    fi
+  fi
+}
+
+stop_all() {
+  for pf in "$GATEWAY_PID_FILE" "$DROPBEAR_PID_FILE" "$TUNNEL_PID_FILE"; do
+    if is_running "$pf"; then
+      kill "$(cat "$pf")" 2>/dev/null || true
+    fi
+    rm -f "$pf"
+  done
+  echo "[ok] agy-bridge stopped"
+}
+
+show_status() {
+  local ts_ip lan_ip tunnel_url token user_name gist_id
+  ts_ip=$(get_tailscale_ip)
+  lan_ip=$(get_lan_ip)
+  tunnel_url=$(get_tunnel_url)
+  token=$(get_token)
+  user_name=$(whoami)
+  gist_id=""
+  [ -f "$BEACON_GIST_FILE" ] && gist_id=$(cat "$BEACON_GIST_FILE")
+
+  echo "=== agy-bridge status ==="
+  is_port_open "$MCP_PORT" && echo "MCP Gateway : RUNNING on 0.0.0.0:$MCP_PORT" || echo "MCP Gateway : STOPPED"
+  is_running "$TUNNEL_PID_FILE" && echo "CF Tunnel   : RUNNING ($tunnel_url)" || echo "CF Tunnel   : STOPPED"
+  is_running "$DROPBEAR_PID_FILE" && echo "SSH Server  : RUNNING on 0.0.0.0:$SSH_PORT" || echo "SSH Server  : STOPPED"
+  echo "ADB TCP     : port $(getprop service.adb.tcp.port 2>/dev/null || echo 'off')"
+  echo "Tailscale IP: ${ts_ip:-none}"
+  echo "LAN IP      : ${lan_ip:-none}"
+  echo "Beacon Gist : ${gist_id:-none}"
+  echo "SSH User    : $user_name"
+  echo "Auth Token  : ${token:-none}"
+}
+
+generate_prompt() {
+  local ts_ip lan_ip tunnel_url token user_name base_url gist_id
+  ts_ip=$(get_tailscale_ip)
+  lan_ip=$(get_lan_ip)
+  tunnel_url=$(get_tunnel_url)
+  token=$(get_token)
+  user_name=$(whoami)
+  gist_id=""
+  [ -f "$BEACON_GIST_FILE" ] && gist_id=$(cat "$BEACON_GIST_FILE")
+
+  if [ -n "$tunnel_url" ]; then
+    base_url="$tunnel_url"
+  elif [ -n "$ts_ip" ]; then
+    base_url="http://$ts_ip:$MCP_PORT"
+  elif [ -n "$lan_ip" ]; then
+    base_url="http://$lan_ip:$MCP_PORT"
+  else
+    base_url="http://<DEVICE_IP>:$MCP_PORT"
+  fi
+
+  cat <<EOF
+You have full remote control of my Android device via \`agy-bridge\` (lightweight MCP Gateway + Root Shell + Thorium + ADB + SSH).
+
+### Connection Details
+- **Primary Base URL**: \`$base_url\`
+- **Auth Token**: \`$token\`
+- **Auth Header**: \`Authorization: Bearer $token\` (or \`?token=$token\`)
+- **Tailscale IP**: \`${ts_ip:-not active}\`
+- **LAN IP**: \`${lan_ip:-not active}\`
+- **Private Locator Gist**: \`${gist_id:-none}\` (run \`gh gist view $gist_id\` if the IP/tunnel URL ever changes)
+
+### Endpoints
+1. **Health & Discovery**:
+   - \`GET $base_url/health\` (no auth)
+   - \`GET $base_url/info\` (auth)
+2. **MCP Servers (Streamable HTTP \`POST /mcp/<name>\` or Legacy SSE \`GET /sse/<name>?token=$token\`)**:
+   - \`$base_url/mcp/device\` — Tools: \`shell_exec\` (supports \`as_root: true\` for Magisk root), \`read_file\`, \`write_file\`, \`list_dir\`.
+   - \`$base_url/mcp/thorium-devtools\` — Full Chrome/Thorium DevTools MCP.
+   - \`$base_url/mcp/thorium-superpowers\` — Thorium tab management, extraction, cookies, raw CDP.
+3. **Direct Thorium CDP (HTTP + WebSocket)**:
+   - \`$base_url/cdp/json/version?token=$token\`
+4. **Direct Network (when on Tailscale or LAN)**:
+   - **SSH**: \`ssh -p $SSH_PORT $user_name@${ts_ip:-${lan_ip:-<DEVICE_IP>}}\`
+   - **ADB**: \`adb connect ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT\`
+
+### Resilience & Recovery Rules
+- Always check \`GET $base_url/health\` first. If unreachable, fetch the latest \`tunnel_url\` / \`tailscale_ip\` from Private Locator Gist \`${gist_id:-none}\`.
+- Use \`shell_exec\` with \`as_root: true\` to recover services, inspect logs, run backups, or manage Android (\`pm\`, \`am\`, \`input\`, \`dumpsys\`, \`logcat\`).
+- On \`/storage/emulated/0\`, always invoke scripts explicitly (\`bash script.sh\`, \`python3 script.py\`) due to Android \`noexec\`.
+EOF
+}
+
+case "${1:-status}" in
+  start|ensure)
+    start_gateway
+    start_tunnel
+    start_ssh
+    start_adb_tcp
+    [ "${1:-}" = "start" ] && sync_beacon
+    ;;
+  stop)
+    stop_all
+    ;;
+  restart)
+    stop_all
+    sleep 0.3
+    start_gateway
+    start_tunnel
+    start_ssh
+    start_adb_tcp
+    sync_beacon
+    ;;
+  status)
+    show_status
+    ;;
+  prompt)
+    generate_prompt
+    ;;
+  sync-beacon)
+    sync_beacon
+    ;;
+  token)
+    get_token
+    ;;
+  add-key)
+    shift
+    if [ -z "${1:-}" ]; then
+      echo "Usage: agy-bridge add-key \"ssh-ed25519 AAAA...\""
+      exit 1
+    fi
+    echo "$1" >>"$SSH_DIR/authorized_keys"
+    chmod 600 "$SSH_DIR/authorized_keys"
+    echo "[ok] SSH public key added to $SSH_DIR/authorized_keys"
+    ;;
+  *)
+    echo "Usage: agy-bridge {start|ensure|stop|restart|status|prompt|sync-beacon|token|add-key \"<pubkey>\"}"
+    exit 1
+    ;;
+esac
