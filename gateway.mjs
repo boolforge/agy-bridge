@@ -66,8 +66,18 @@ const STDIO_SERVERS = {
   },
 };
 
+// Crash-proof process guards: never die on malformed packets or broken pipes
+process.on('uncaughtException', (err) => {
+  console.error('[agy-bridge] uncaughtException (recovered):', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[agy-bridge] unhandledRejection (recovered):', reason);
+});
+
+const IDLE_REAP_MS = parseInt(process.env.AGY_IDLE_REAP_MS || String(10 * 60 * 1000), 10);
+
 // ============================================================================
-// 1. Lazy Stdio MCP Bridge (multiplexes JSON-RPC requests over a single child)
+// 1. Lazy Self-Healing Stdio MCP Bridge (auto-reaps idle children to save RAM)
 // ============================================================================
 class StdioMcpBridge {
   constructor(name, spec) {
@@ -77,12 +87,13 @@ class StdioMcpBridge {
     this.buf = '';
     this.pending = new Map(); // internalId -> { resolve, reject, origId, timer }
     this.nextId = 1;
-    this.initialized = false;
+    this.lastUsed = 0;
   }
 
   ensureStarted() {
+    this.lastUsed = Date.now();
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) return;
-    this.initialized = false;
+    this.buf = '';
     this.proc = spawn(this.spec.command, this.spec.args || [], {
       env: BASE_ENV,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -90,6 +101,9 @@ class StdioMcpBridge {
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk) => this._onData(chunk));
     this.proc.stderr.on('data', () => {}); // keep drained
+    this.proc.on('error', (err) => {
+      console.error(`[agy-bridge] bridge ${this.name} spawn error:`, err.message);
+    });
     this.proc.on('exit', () => {
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
@@ -97,8 +111,20 @@ class StdioMcpBridge {
       }
       this.pending.clear();
       this.proc = null;
-      this.initialized = false;
     });
+  }
+
+  reapIfIdle() {
+    if (
+      this.proc &&
+      this.pending.size === 0 &&
+      Date.now() - this.lastUsed > IDLE_REAP_MS
+    ) {
+      try {
+        this.proc.kill('SIGTERM');
+      } catch {}
+      this.proc = null;
+    }
   }
 
   _onData(chunk) {
@@ -150,6 +176,9 @@ const bridges = new Map();
 for (const [name, spec] of Object.entries(STDIO_SERVERS)) {
   bridges.set(name, new StdioMcpBridge(name, spec));
 }
+setInterval(() => {
+  for (const b of bridges.values()) b.reapIfIdle();
+}, 60_000).unref();
 
 // ============================================================================
 // 2. Built-in "device" MCP Server (shell_exec, root/su, rish, files, adb_exec)
