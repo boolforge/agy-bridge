@@ -551,30 +551,52 @@ fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &st
     }
 }
 
-fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 
-    let mut raw = Vec::with_capacity(4096);
-    let mut buf = [0u8; 4096];
+static REQ_TOTAL: AtomicU64 = AtomicU64::new(0);
+static REQ_ERR: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_CONNS: AtomicU64 = AtomicU64::new(0);
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const WORKER_COUNT: usize = 4;
+const WORKER_STACK_BYTES: usize = 128 * 1024;
+
+fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
+    ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+    REQ_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut raw = Vec::with_capacity(2048);
+    let mut buf = [0u8; 2048];
     let header_end;
     loop {
         match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => { ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed); return; }
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
                 if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                     header_end = pos + 4;
                     break;
                 }
-                if raw.len() > 65536 { return; }
+                if raw.len() > MAX_HEADER_BYTES {
+                    REQ_ERR.fetch_add(1, Ordering::Relaxed);
+                    ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
             }
         }
     }
 
     let head_str = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = head_str.lines();
-    let req_line = match lines.next() { Some(l) => l, None => return };
+    let req_line = match lines.next() {
+        Some(l) => l,
+        None => { ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed); return; }
+    };
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let full_path = parts.next().unwrap_or("/");
@@ -589,27 +611,35 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     if method == "OPTIONS" {
         write_http(&mut stream, "204 No Content", "text/plain", "");
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
     if path == "/health" {
         let body = format!(
-            r#"{{"ok":true,"service":"agy-bridged","version":"2.0.0","pid":{},"rss_kb":{},"uptime_s":{}}}"#,
-            std::process::id(), read_rss_kb(), cfg.started_at.elapsed().as_secs()
+            r#"{{"ok":true,"service":"agy-bridged","version":"3.0.0","pid":{},"rss_kb":{},"uptime_s":{},"req_total":{},"req_err":{},"active_conns":{}}}"#,
+            std::process::id(),
+            read_rss_kb(),
+            cfg.started_at.elapsed().as_secs(),
+            REQ_TOTAL.load(Ordering::Relaxed),
+            REQ_ERR.load(Ordering::Relaxed),
+            ACTIVE_CONNS.load(Ordering::Relaxed)
         );
         write_http(&mut stream, "200 OK", "application/json", &body);
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
     if !check_auth(&headers, query, &cfg.token) {
+        REQ_ERR.fetch_add(1, Ordering::Relaxed);
         write_http(&mut stream, "401 Unauthorized", "application/json", r#"{"error":"Unauthorized"}"#);
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
-    // Read remaining body if Content-Length is present
-    let content_len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let content_len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0).min(MAX_BODY_BYTES);
     let mut body = raw[header_end..].to_vec();
-    while body.len() < content_len && body.len() < 4 * 1024 * 1024 {
+    while body.len() < content_len {
         match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => body.extend_from_slice(&buf[..n]),
@@ -618,22 +648,25 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     if path == "/info" {
         let info = format!(
-            r#"{{"ok":true,"service":"agy-bridged","rss_kb":{},"uptime_s":{},"servers":["device","thorium-devtools","thorium-superpowers"],"endpoints":{{"streamableHttp":"/mcp/<server>","cdp":"/cdp/json/version"}},"sshPort":8022,"adbPort":5555}}"#,
-            read_rss_kb(), cfg.started_at.elapsed().as_secs()
+            r#"{{"ok":true,"service":"agy-bridged","version":"3.0.0","rss_kb":{},"uptime_s":{},"workers":{},"servers":["device","thorium-devtools","thorium-superpowers"],"endpoints":{{"streamableHttp":"/mcp/<server>","cdp":"/cdp/json/version"}},"sshPort":8022,"adbPort":5555}}"#,
+            read_rss_kb(), cfg.started_at.elapsed().as_secs(), WORKER_COUNT
         );
         write_http(&mut stream, "200 OK", "application/json", &info);
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
     if let Some(rest) = path.strip_prefix("/cdp") {
         let target = if rest.is_empty() { "/".to_string() } else { rest.to_string() };
         proxy_cdp(stream, &cfg, method, &target, &headers, &body);
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
     if let Some(server_name) = path.strip_prefix("/mcp/") {
         if method != "POST" {
             write_http(&mut stream, "405 Method Not Allowed", "application/json", r#"{"error":"Use POST"}"#);
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
             return;
         }
         let server_name = server_name.trim_end_matches('/');
@@ -641,7 +674,9 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
         let parsed = match JsonParser::parse(&body_str) {
             Ok(j) => j,
             Err(e) => {
+                REQ_ERR.fetch_add(1, Ordering::Relaxed);
                 write_http(&mut stream, "400 Bad Request", "application/json", &format!(r#"{{"error":"Invalid JSON: {}"}}"#, e));
+                ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
         };
@@ -650,6 +685,7 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
                 Some(resp) => write_http(&mut stream, "200 OK", "application/json", &resp),
                 None => write_http(&mut stream, "202 Accepted", "application/json", ""),
             }
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
             return;
         }
         if let Some(mtx) = cfg.bridges.get(server_name) {
@@ -658,15 +694,21 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
             match bridge.send(&cfg, &body_str, is_notif) {
                 Ok(Some(resp)) => write_http(&mut stream, "200 OK", "application/json", resp.trim()),
                 Ok(None) => write_http(&mut stream, "202 Accepted", "application/json", ""),
-                Err(e) => write_http(&mut stream, "502 Bad Gateway", "application/json", &format!(r#"{{"error":"{}"}}"#, e)),
+                Err(e) => {
+                    REQ_ERR.fetch_add(1, Ordering::Relaxed);
+                    write_http(&mut stream, "502 Bad Gateway", "application/json", &format!(r#"{{"error":"{}"}}"#, e));
+                }
             }
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
             return;
         }
         write_http(&mut stream, "404 Not Found", "application/json", r#"{"error":"Unknown MCP server"}"#);
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
     write_http(&mut stream, "404 Not Found", "application/json", r#"{"error":"Not found"}"#);
+    ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn main() {
@@ -688,9 +730,9 @@ fn main() {
         bridges,
     });
 
-    // Background idle-reaper thread (0.00% CPU, wakes once per 60s)
+    // Background idle-reaper thread (64KB stack, 0.00% CPU, wakes once per 60s)
     let cfg_reap = Arc::clone(&cfg);
-    thread::spawn(move || loop {
+    let _ = thread::Builder::new().name("reaper".into()).stack_size(64 * 1024).spawn(move || loop {
         thread::sleep(Duration::from_secs(60));
         for mtx in cfg_reap.bridges.values() {
             if let Ok(mut b) = mtx.lock() {
@@ -699,12 +741,33 @@ fn main() {
         }
     });
 
-    let listener = TcpListener::bind(format!("0.0.0.0:{}", port))
+    // Bounded fixed-size worker pool (4 threads x 128KB stack = O(1) deterministic RAM)
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(32);
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..WORKER_COUNT {
+        let rx_c = Arc::clone(&rx);
+        let cfg_c = Arc::clone(&cfg);
+        let _ = thread::Builder::new()
+            .name(format!("w{}", i))
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || loop {
+                let stream = {
+                    let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                match stream {
+                    Ok(s) => handle_client(s, Arc::clone(&cfg_c)),
+                    Err(_) => break,
+                }
+            });
+    }
+
+    let listener = TcpListener::bind(format!("0.0.0.0:{}", cfg.port))
         .expect("Failed to bind agy-bridged port");
-    eprintln!("[agy-bridged] v2.0 listening on 0.0.0.0:{} (PID {}, RSS {} KB)", port, std::process::id(), read_rss_kb());
+    eprintln!("[agy-bridged] v3.0 listening on 0.0.0.0:{} (PID {}, RSS {} KB, {} workers)", cfg.port, std::process::id(), read_rss_kb(), WORKER_COUNT);
 
     for stream in listener.incoming().flatten() {
-        let c = Arc::clone(&cfg);
-        thread::spawn(move || handle_client(stream, c));
+        // Non-blocking backpressure: drop excess burst cleanly instead of OOMing
+        let _ = tx.try_send(stream);
     }
 }
