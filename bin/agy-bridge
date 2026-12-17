@@ -230,8 +230,10 @@ generate_prompt() {
   gist_id=""
   [ -f "$BEACON_GIST_FILE" ] && gist_id=$(cat "$BEACON_GIST_FILE")
   duck_domain=""
+  duck_token=""
   if [ -f "$BRIDGE_DIR/duckdns.env" ]; then
     duck_domain=$(awk -F= '/^DUCKDNS_DOMAIN=/{print $2 ".duckdns.org"}' "$BRIDGE_DIR/duckdns.env" 2>/dev/null || true)
+    duck_token=$(awk -F= '/^DUCKDNS_TOKEN=/{print $2}' "$BRIDGE_DIR/duckdns.env" 2>/dev/null || true)
   fi
 
   ts_url=""
@@ -248,30 +250,48 @@ generate_prompt() {
   fi
 
   cat <<EOF
-You have full remote control of my Android device via \`agy-bridge\` (lightweight MCP Gateway + Magisk Root Shell + Thorium Browser + ADB + SSH).
+You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` (lightweight MCP Gateway + Magisk Root Shell + Shizuku + Thorium Browser + ADB + SSH).
 
-### 1. Connection Endpoints & Credentials
-- **Direct Tailscale URL (fastest, private)**: \`${ts_url:-not active}\`
-- **Public HTTPS Tunnel URL (NAT-safe fallback)**: \`${tunnel_url:-not active}\`
-- **DuckDNS Domain**: \`${duck_domain:-not configured}\`
+### 1. All Connection URLs & Credentials
+- **Tailscale Direct URL (primary, private)**: \`${ts_url:-not active}\`
 - **Tailscale IP**: \`${ts_ip:-not active}\`
+- **Cloudflare HTTPS Tunnel URL (NAT-safe fallback)**: \`${tunnel_url:-not active}\`
+- **DuckDNS Domain**: \`${duck_domain:-not configured}\`
+- **DuckDNS Update Token**: \`${duck_token:-not configured}\`
 - **LAN IP**: \`${lan_ip:-not active}\`
-- **Bearer Auth Token**: \`$token\`
-- **How to Authenticate**:
-  - Header (preferred): \`Authorization: Bearer $token\` (or \`X-API-Key: $token\`)
-  - Query param (for SSE/WebSocket/CDP): \`?token=$token\`
-- **Private Locator Gist (auto-updated)**: \`${gist_id:-none}\` (run \`gh gist view ${gist_id:-<GIST_ID>}\` if the IP or tunnel URL ever changes)
+- **MCP / HTTP / CDP Auth Token**: \`$token\`
+  - Header: \`Authorization: Bearer $token\` (or \`X-API-Key: $token\`)
+  - Query param (SSE / WebSocket / CDP): \`?token=$token\`
+- **SSH User**: \`$user_name\` | **SSH Port**: \`$SSH_PORT\` | **Authorized Keys**: \`$SSH_DIR/authorized_keys\`
+- **ADB over TCP**: \`${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT\`
+- **Private Locator Gist (auto-updated)**: \`${gist_id:-none}\` (\`gh gist view ${gist_id:-<GIST_ID>}\`)
 
-### 2. MCP Servers (Streamable HTTP & Legacy SSE)
-All MCP servers work on BOTH the Tailscale URL (\`${ts_url:-$base_url}\`) and the HTTPS Tunnel URL (\`${tunnel_url:-$base_url}\`):
-- **Device Control & Root Shell**:
+### 2. How to Access ROOT (\`uid=0\`, Magisk) via ANY Method
+1. **Via MCP Gateway (works over Tailscale AND Cloudflare HTTPS)**:
+   Call \`POST $base_url/mcp/device\` with tool \`shell_exec\` and \`"as_root": true\`:
+   \`\`\`bash
+   curl -s -X POST $base_url/mcp/device \\
+     -H "Authorization: Bearer $token" \\
+     -H "Content-Type: application/json" \\
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell_exec","arguments":{"command":"id && whoami","as_root":true}}}'
+   \`\`\`
+2. **Via ADB over Tailscale**:
+   \`\`\`bash
+   adb connect ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT
+   adb -s ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT shell su -c "id"
+   \`\`\`
+3. **Via SSH over Tailscale** (add your pubkey via \`agy-bridge add-key "<pubkey>"\`):
+   \`\`\`bash
+   ssh -p $SSH_PORT $user_name@${ts_ip:-${lan_ip:-<DEVICE_IP>}} "su -c 'id'"
+   \`\`\`
+4. **Via Shizuku (\`uid=2000\`, no root needed)**:
+   Run \`rish -c "<command>"\` inside \`shell_exec\`, ADB, or SSH.
+
+### 3. MCP Servers & Thorium CDP
+All work on BOTH \`${ts_url:-$base_url}\` (Tailscale) and \`${tunnel_url:-$base_url}\` (Cloudflare HTTPS):
+- **Device MCP** (\`shell_exec\` w/ \`as_root\`, \`read_file\`, \`write_file\`, \`list_dir\`):
   - Streamable HTTP: \`POST $base_url/mcp/device\`
   - Legacy SSE: \`GET $base_url/sse/device?token=$token\`
-  - Tools:
-    - \`shell_exec({ command, cwd?, as_root?: true|false, timeout_ms? })\` — Set \`"as_root": true\` to run as **Magisk root (\`uid=0\`)** via \`/system/bin/su -c\`.
-    - \`read_file({ path, max_bytes? })\`
-    - \`write_file({ path, content })\`
-    - \`list_dir({ path })\`
 - **Thorium DevTools MCP** (browser automation, DOM, screenshots, network, console, extensions):
   - \`POST $base_url/mcp/thorium-devtools\` | \`GET $base_url/sse/thorium-devtools?token=$token\`
 - **Thorium Superpowers MCP** (tabs, page extraction, cookies, raw CDP):
@@ -279,28 +299,8 @@ All MCP servers work on BOTH the Tailscale URL (\`${ts_url:-$base_url}\`) and th
 - **Direct Thorium CDP (HTTP + WebSocket)**:
   - \`$base_url/cdp/json/version?token=$token\`
 
-### 3. Quick Test Examples (curl)
-- **Health check (no auth)**:
-  \`\`\`bash
-  curl -s $base_url/health
-  \`\`\`
-- **Run a Root command via MCP**:
-  \`\`\`bash
-  curl -s -X POST $base_url/mcp/device \\
-    -H "Authorization: Bearer $token" \\
-    -H "Content-Type: application/json" \\
-    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell_exec","arguments":{"command":"id && uname -a","as_root":true}}}'
-  \`\`\`
-
-### 4. Direct Network Access (Tailscale / LAN)
-- **ADB over TCP (with root via \`adb shell su -c ...\`):**
-  \`adb connect ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT\`
-- **SSH (key auth in \`~/.ssh/authorized_keys\`, user \`$user_name\`):**
-  \`ssh -p $SSH_PORT $user_name@${ts_ip:-${lan_ip:-<DEVICE_IP>}}\`
-
-### 5. Resilience & Android Rules
-- Check \`GET $base_url/health\` first. If unreachable, try the alternate URL (Tailscale vs Cloudflare Tunnel) or read the latest \`tunnel_url\` / \`tailscale_ip\` from Private Locator Gist \`${gist_id:-none}\`.
-- Use \`shell_exec\` with \`"as_root": true\` for system recovery, backups, package management (\`pm\`), activity control (\`am\`), input injection (\`input tap/swipe/text\`), \`dumpsys\`, and \`logcat\`.
+### 4. Resilience & Android Rules
+- Check \`GET $base_url/health\` first (no auth). If unreachable, switch between Tailscale (\`${ts_url:-none}\`) and Cloudflare Tunnel (\`${tunnel_url:-none}\`), or fetch the latest locator JSON from Gist \`${gist_id:-none}\`.
 - On \`/storage/emulated/0\`, always invoke scripts explicitly (\`bash script.sh\`, \`python3 script.py\`) due to Android \`noexec\`.
 EOF
 }
