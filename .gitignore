@@ -5,3 +5,4 @@ token
 beacon.json
 tunnel_url
 beacon_gist_id
+rust/target/

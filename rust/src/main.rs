@@ -1,0 +1,710 @@
+//! agy-bridged v2.0 — Ultra-lightweight (<2MB RSS), zero-dependency Rust MCP Gateway,
+//! Root/Shizuku Device Controller, Thorium CDP Proxy & Self-Healing Android Supervisor.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// ============================================================================
+// 1. Minimal Zero-Dependency JSON Parser & Serializer
+// ============================================================================
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        if let Json::Obj(pairs) = self {
+            for (k, v) in pairs {
+                if k == key {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+    fn as_str(&self) -> Option<&str> {
+        if let Json::Str(s) = self { Some(s.as_str()) } else { None }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        if let Json::Bool(b) = self { Some(*b) } else { None }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        if let Json::Num(n) = self { Some(*n as u64) } else { None }
+    }
+    fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+    fn write_to(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    out.push_str(&format!("{}", *n as i64));
+                } else {
+                    out.push_str(&format!("{}", n));
+                }
+            }
+            Json::Str(s) => write_json_str(s, out),
+            Json::Arr(a) => {
+                out.push('[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    v.write_to(out);
+                }
+                out.push(']');
+            }
+            Json::Obj(pairs) => {
+                out.push('{');
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    write_json_str(k, out);
+                    out.push(':');
+                    v.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse(s: &'a str) -> Result<Json, String> {
+        let mut p = JsonParser { b: s.as_bytes(), i: 0 };
+        p.skip_ws();
+        p.parse_val()
+    }
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+            self.i += 1;
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+    fn parse_val(&mut self) -> Result<Json, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_obj(),
+            Some(b'[') => self.parse_arr(),
+            Some(b'"') => self.parse_str().map(Json::Str),
+            Some(b't') if self.b[self.i..].starts_with(b"true") => { self.i += 4; Ok(Json::Bool(true)) }
+            Some(b'f') if self.b[self.i..].starts_with(b"false") => { self.i += 5; Ok(Json::Bool(false)) }
+            Some(b'n') if self.b[self.i..].starts_with(b"null") => { self.i += 4; Ok(Json::Null) }
+            Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_num(),
+            _ => Err(format!("Unexpected token at {}", self.i)),
+        }
+    }
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.i += 1; // skip '"'
+        let mut s = String::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' { return Ok(s); }
+            if c == b'\\' {
+                if self.i >= self.b.len() { return Err("EOF in escape".into()); }
+                let e = self.b[self.i];
+                self.i += 1;
+                match e {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'b' => s.push('\x08'),
+                    b'f' => s.push('\x0c'),
+                    b'u' => {
+                        if self.i + 4 > self.b.len() { return Err("Bad \\u".into()); }
+                        let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).unwrap_or("0000");
+                        self.i += 4;
+                        if let Ok(code) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(code) { s.push(ch); }
+                        }
+                    }
+                    _ => s.push(e as char),
+                }
+            } else {
+                // Handle UTF-8 multi-byte characters cleanly
+                let start = self.i - 1;
+                let mut end = self.i;
+                while end < self.b.len() && (self.b[end] & 0xC0) == 0x80 {
+                    end += 1;
+                }
+                if let Ok(ch_str) = std::str::from_utf8(&self.b[start..end]) {
+                    s.push_str(ch_str);
+                }
+                self.i = end;
+            }
+        }
+        Err("Unterminated string".into())
+    }
+    fn parse_num(&mut self) -> Result<Json, String> {
+        let start = self.i;
+        while self.i < self.b.len() && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+            self.i += 1;
+        }
+        let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "Bad num")?;
+        s.parse::<f64>().map(Json::Num).map_err(|_| "Bad num".into())
+    }
+    fn parse_arr(&mut self) -> Result<Json, String> {
+        self.i += 1;
+        let mut arr = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b']') { self.i += 1; return Ok(Json::Arr(arr)); }
+            arr.push(self.parse_val()?);
+            self.skip_ws();
+            if self.peek() == Some(b',') { self.i += 1; }
+            else if self.peek() == Some(b']') { self.i += 1; return Ok(Json::Arr(arr)); }
+            else { return Err("Expected , or ]".into()); }
+        }
+    }
+    fn parse_obj(&mut self) -> Result<Json, String> {
+        self.i += 1;
+        let mut pairs = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'}') { self.i += 1; return Ok(Json::Obj(pairs)); }
+            let k = self.parse_str()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') { return Err("Expected :".into()); }
+            self.i += 1;
+            let v = self.parse_val()?;
+            pairs.push((k, v));
+            self.skip_ws();
+            if self.peek() == Some(b',') { self.i += 1; }
+            else if self.peek() == Some(b'}') { self.i += 1; return Ok(Json::Obj(pairs)); }
+            else { return Err("Expected , or }".into()); }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Lazy Self-Healing Stdio MCP Bridge (auto-reaps idle children)
+// ============================================================================
+struct StdioBridge {
+    cmd: String,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<std::process::ChildStdout>>,
+    last_used: Instant,
+}
+
+impl StdioBridge {
+    fn new(cmd: &str) -> Self {
+        Self { cmd: cmd.to_string(), child: None, stdin: None, stdout: None, last_used: Instant::now() }
+    }
+    fn ensure_started(&mut self, cfg: &Config) -> Result<(), String> {
+        self.last_used = Instant::now();
+        if let Some(ref mut c) = self.child {
+            if matches!(c.try_wait(), Ok(None)) {
+                return Ok(());
+            }
+        }
+        let mut c = Command::new(&self.cmd)
+            .env("HOME", &cfg.home)
+            .env("PREFIX", &cfg.prefix)
+            .env("LD_LIBRARY_PATH", format!("{}/lib", cfg.prefix))
+            .env("PATH", format!("{}/bin:/system/bin:/vendor/bin", cfg.prefix))
+            .env("THORIUM_CDP_URL", format!("http://127.0.0.1:{}", cfg.cdp_port))
+            .env("CLUSTERX_EXT_ID", "okgcoipohkchfcbgoclmkmochpfbimgo")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {}: {}", self.cmd, e))?;
+        self.stdin = c.stdin.take();
+        self.stdout = c.stdout.take().map(BufReader::new);
+        self.child = Some(c);
+        Ok(())
+    }
+    fn send(&mut self, cfg: &Config, raw_line: &str, is_notification: bool) -> Result<Option<String>, String> {
+        self.ensure_started(cfg)?;
+        let write_res = {
+            let stdin = self.stdin.as_mut().ok_or("No stdin")?;
+            writeln!(stdin, "{}", raw_line.trim()).and_then(|_| stdin.flush())
+        };
+        if let Err(e) = write_res {
+            self.kill();
+            return Err(format!("Write failed: {}", e));
+        }
+        if is_notification {
+            return Ok(None);
+        }
+        let mut resp = String::new();
+        let read_res = {
+            let stdout = self.stdout.as_mut().ok_or("No stdout")?;
+            stdout.read_line(&mut resp)
+        };
+        match read_res {
+            Ok(0) => {
+                self.kill();
+                Err("MCP server closed stdout".into())
+            }
+            Ok(_) => Ok(Some(resp)),
+            Err(e) => {
+                self.kill();
+                Err(format!("Read failed: {}", e))
+            }
+        }
+    }
+    fn reap_if_idle(&mut self, idle_secs: u64) {
+        if self.child.is_some() && self.last_used.elapsed() > Duration::from_secs(idle_secs) {
+            self.kill();
+        }
+    }
+    fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.stdin = None;
+        self.stdout = None;
+    }
+}
+
+// ============================================================================
+// 3. Config & System Telemetry
+// ============================================================================
+struct Config {
+    home: String,
+    prefix: String,
+    port: u16,
+    cdp_port: u16,
+    token: String,
+    started_at: Instant,
+    bridges: HashMap<String, Mutex<StdioBridge>>,
+}
+
+fn read_rss_kb() -> u64 {
+    if let Ok(s) = fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(num) = rest.split_whitespace().next() {
+                    if let Ok(kb) = num.parse::<u64>() { return kb; }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn protect_from_oom() {
+    let pid = std::process::id();
+    let _ = Command::new("/system/bin/su")
+        .args(["-c", &format!("echo -1000 > /proc/{}/oom_score_adj", pid)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn load_or_create_token(home: &str) -> String {
+    if let Ok(t) = env::var("AGY_BRIDGE_TOKEN") {
+        if !t.is_empty() { return t; }
+    }
+    let path = format!("{}/agy-bridge/token", home);
+    if let Ok(s) = fs::read_to_string(&path) {
+        let t = s.trim().to_string();
+        if !t.is_empty() { return t; }
+    }
+    let mut buf = [0u8; 24];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    }
+    let mut hex = String::from("agy_");
+    for b in buf { hex.push_str(&format!("{:02x}", b)); }
+    let _ = fs::create_dir_all(format!("{}/agy-bridge", home));
+    let _ = fs::write(&path, format!("{}\n", hex));
+    hex
+}
+
+// ============================================================================
+// 4. Built-in "device" MCP Server (shell_exec + root/shizuku + files + stats)
+// ============================================================================
+const DEVICE_TOOLS_JSON: &str = r#"{"tools":[
+{"name":"shell_exec","description":"Execute any shell command on Android (normal, Magisk root via as_root:true, or Shizuku via as_shizuku:true).","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"as_root":{"type":"boolean"},"as_shizuku":{"type":"boolean"}},"required":["command"]}},
+{"name":"read_file","description":"Read a text file from the Android device.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"number"}},"required":["path"]}},
+{"name":"write_file","description":"Write or overwrite a text file on the Android device.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
+{"name":"list_dir","description":"List files and directories at a given path.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+{"name":"device_stats","description":"Return live agy-bridged RSS memory, uptime, and Android memory/battery stats.","inputSchema":{"type":"object","properties":{}}}
+]}"#;
+
+fn handle_device_mcp(cfg: &Config, req: &Json) -> Option<String> {
+    let id = req.get("id");
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let id_str = id.map(|v| v.to_json_string()).unwrap_or_else(|| "null".into());
+
+    match method {
+        "notifications/initialized" => None,
+        "ping" => Some(format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#, id_str)),
+        "initialize" => Some(format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"agy-bridged","version":"2.0.0"}}}}}}"#,
+            id_str
+        )),
+        "tools/list" => Some(format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, id_str, DEVICE_TOOLS_JSON)),
+        "tools/call" => {
+            let params = req.get("params");
+            let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.and_then(|p| p.get("arguments"));
+            let (is_err, text) = match name {
+                "shell_exec" => {
+                    let cmd = args.and_then(|a| a.get("command")).and_then(|v| v.as_str()).unwrap_or("");
+                    let cwd = args.and_then(|a| a.get("cwd")).and_then(|v| v.as_str()).unwrap_or(&cfg.home);
+                    let as_root = args.and_then(|a| a.get("as_root")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let as_shizuku = args.and_then(|a| a.get("as_shizuku")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut c = if as_root {
+                        let mut x = Command::new("/system/bin/su");
+                        x.args(["-c", cmd]);
+                        x
+                    } else if as_shizuku {
+                        let mut x = Command::new(format!("{}/bin/rish", cfg.prefix));
+                        x.args(["-c", cmd]);
+                        x
+                    } else {
+                        let mut x = Command::new("/system/bin/sh");
+                        x.args(["-c", cmd]);
+                        x
+                    };
+                    c.current_dir(cwd)
+                        .env("HOME", &cfg.home)
+                        .env("PREFIX", &cfg.prefix)
+                        .env("LD_LIBRARY_PATH", format!("{}/lib", cfg.prefix))
+                        .env("PATH", format!("{}/bin:/system/bin:/vendor/bin", cfg.prefix));
+                    match c.output() {
+                        Ok(out) => {
+                            let res = Json::Obj(vec![
+                                ("exitCode".into(), Json::Num(out.status.code().unwrap_or(-1) as f64)),
+                                ("stdout".into(), Json::Str(String::from_utf8_lossy(&out.stdout).into_owned())),
+                                ("stderr".into(), Json::Str(String::from_utf8_lossy(&out.stderr).into_owned())),
+                            ]);
+                            (false, res.to_json_string())
+                        }
+                        Err(e) => (true, format!("Exec error: {}", e)),
+                    }
+                }
+                "read_file" => {
+                    let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+                    let max_b = args.and_then(|a| a.get("max_bytes")).and_then(|v| v.as_u64()).unwrap_or(100_000) as usize;
+                    match fs::read(path) {
+                        Ok(bytes) => {
+                            let slice = &bytes[..bytes.len().min(max_b)];
+                            (false, String::from_utf8_lossy(slice).into_owned())
+                        }
+                        Err(e) => (true, format!("Read error: {}", e)),
+                    }
+                }
+                "write_file" => {
+                    let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+                    let content = args.and_then(|a| a.get("content")).and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(parent) = Path::new(path).parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match fs::write(path, content) {
+                        Ok(_) => (false, format!("Wrote {} bytes to {}", content.len(), path)),
+                        Err(e) => (true, format!("Write error: {}", e)),
+                    }
+                }
+                "list_dir" => {
+                    let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or(&cfg.home);
+                    match fs::read_dir(path) {
+                        Ok(entries) => {
+                            let mut arr = Vec::new();
+                            for e in entries.flatten() {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                let kind = match e.file_type() {
+                                    Ok(ft) if ft.is_dir() => "dir",
+                                    Ok(ft) if ft.is_symlink() => "symlink",
+                                    _ => "file",
+                                };
+                                arr.push(Json::Obj(vec![
+                                    ("name".into(), Json::Str(name)),
+                                    ("type".into(), Json::Str(kind.into())),
+                                ]));
+                            }
+                            (false, Json::Arr(arr).to_json_string())
+                        }
+                        Err(e) => (true, format!("List error: {}", e)),
+                    }
+                }
+                "device_stats" => {
+                    let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default()
+                        .lines().take(3).collect::<Vec<_>>().join(" | ");
+                    let stats = Json::Obj(vec![
+                        ("pid".into(), Json::Num(std::process::id() as f64)),
+                        ("rss_kb".into(), Json::Num(read_rss_kb() as f64)),
+                        ("uptime_s".into(), Json::Num(cfg.started_at.elapsed().as_secs() as f64)),
+                        ("meminfo".into(), Json::Str(mem)),
+                    ]);
+                    (false, stats.to_json_string())
+                }
+                _ => return Some(format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32601,"message":"Unknown tool"}}}}"#, id_str)),
+            };
+            let mut esc = String::new();
+            write_json_str(&text, &mut esc);
+            Some(format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{{"type":"text","text":{}}}],"isError":{}}}}}"#,
+                id_str, esc, is_err
+            ))
+        }
+        _ => Some(format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32601,"message":"Method not found"}}}}"#, id_str)),
+    }
+}
+
+// ============================================================================
+// 5. HTTP/1.1 + WebSocket CDP Proxy Handler
+// ============================================================================
+fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, Mcp-Session-Id\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n{}",
+        status, content_type, body.len(), body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn check_auth(headers: &HashMap<String, String>, query: &str, token: &str) -> bool {
+    if let Some(a) = headers.get("authorization") {
+        if a == &format!("Bearer {}", token) { return true; }
+    }
+    if let Some(k) = headers.get("x-api-key") {
+        if k == token { return true; }
+    }
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("token=") {
+            if val == token { return true; }
+        }
+    }
+    false
+}
+
+fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &str, headers: &HashMap<String, String>, body: &[u8]) {
+    let addr = format!("127.0.0.1:{}", cfg.cdp_port);
+    let upstream = TcpStream::connect(&addr).or_else(|_| {
+        // Auto-heal Thorium CDP once if unreachable
+        let _ = Command::new("/system/bin/su")
+            .args(["-c", &format!("LD_LIBRARY_PATH={}/lib {}/bin/thorium-cdp-ctl start", cfg.prefix, cfg.prefix)])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        thread::sleep(Duration::from_millis(500));
+        TcpStream::connect(&addr)
+    });
+    let mut up = match upstream {
+        Ok(s) => s,
+        Err(e) => {
+            write_http(&mut client, "502 Bad Gateway", "application/json", &format!(r#"{{"error":"CDP unreachable: {}"}}"#, e));
+            return;
+        }
+    };
+    let mut req_head = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", method, target_path, addr);
+    for (k, v) in headers {
+        if k != "host" {
+            req_head.push_str(&format!("{}: {}\r\n", k, v));
+        }
+    }
+    req_head.push_str("\r\n");
+    if up.write_all(req_head.as_bytes()).is_err() || (!body.is_empty() && up.write_all(body).is_err()) {
+        return;
+    }
+    let _ = client.set_read_timeout(None);
+    let _ = up.set_read_timeout(None);
+    if let (Ok(mut c2), Ok(mut u2)) = (client.try_clone(), up.try_clone()) {
+        let t = thread::spawn(move || { let _ = std::io::copy(&mut c2, &mut u2); });
+        let _ = std::io::copy(&mut up, &mut client);
+        let _ = t.join();
+    }
+}
+
+fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    let header_end;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+                if raw.len() > 65536 { return; }
+            }
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&raw[..header_end]);
+    let mut lines = head_str.lines();
+    let req_line = match lines.next() { Some(l) => l, None => return };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let full_path = parts.next().unwrap_or("/");
+    let (path, query) = full_path.split_once('?').unwrap_or((full_path, ""));
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    if method == "OPTIONS" {
+        write_http(&mut stream, "204 No Content", "text/plain", "");
+        return;
+    }
+
+    if path == "/health" {
+        let body = format!(
+            r#"{{"ok":true,"service":"agy-bridged","version":"2.0.0","pid":{},"rss_kb":{},"uptime_s":{}}}"#,
+            std::process::id(), read_rss_kb(), cfg.started_at.elapsed().as_secs()
+        );
+        write_http(&mut stream, "200 OK", "application/json", &body);
+        return;
+    }
+
+    if !check_auth(&headers, query, &cfg.token) {
+        write_http(&mut stream, "401 Unauthorized", "application/json", r#"{"error":"Unauthorized"}"#);
+        return;
+    }
+
+    // Read remaining body if Content-Length is present
+    let content_len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < content_len && body.len() < 4 * 1024 * 1024 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&buf[..n]),
+        }
+    }
+
+    if path == "/info" {
+        let info = format!(
+            r#"{{"ok":true,"service":"agy-bridged","rss_kb":{},"uptime_s":{},"servers":["device","thorium-devtools","thorium-superpowers"],"endpoints":{{"streamableHttp":"/mcp/<server>","cdp":"/cdp/json/version"}},"sshPort":8022,"adbPort":5555}}"#,
+            read_rss_kb(), cfg.started_at.elapsed().as_secs()
+        );
+        write_http(&mut stream, "200 OK", "application/json", &info);
+        return;
+    }
+
+    if let Some(rest) = path.strip_prefix("/cdp") {
+        let target = if rest.is_empty() { "/".to_string() } else { rest.to_string() };
+        proxy_cdp(stream, &cfg, method, &target, &headers, &body);
+        return;
+    }
+
+    if let Some(server_name) = path.strip_prefix("/mcp/") {
+        if method != "POST" {
+            write_http(&mut stream, "405 Method Not Allowed", "application/json", r#"{"error":"Use POST"}"#);
+            return;
+        }
+        let server_name = server_name.trim_end_matches('/');
+        let body_str = String::from_utf8_lossy(&body);
+        let parsed = match JsonParser::parse(&body_str) {
+            Ok(j) => j,
+            Err(e) => {
+                write_http(&mut stream, "400 Bad Request", "application/json", &format!(r#"{{"error":"Invalid JSON: {}"}}"#, e));
+                return;
+            }
+        };
+        if server_name == "device" {
+            match handle_device_mcp(&cfg, &parsed) {
+                Some(resp) => write_http(&mut stream, "200 OK", "application/json", &resp),
+                None => write_http(&mut stream, "202 Accepted", "application/json", ""),
+            }
+            return;
+        }
+        if let Some(mtx) = cfg.bridges.get(server_name) {
+            let is_notif = parsed.get("id").is_none();
+            let mut bridge = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            match bridge.send(&cfg, &body_str, is_notif) {
+                Ok(Some(resp)) => write_http(&mut stream, "200 OK", "application/json", resp.trim()),
+                Ok(None) => write_http(&mut stream, "202 Accepted", "application/json", ""),
+                Err(e) => write_http(&mut stream, "502 Bad Gateway", "application/json", &format!(r#"{{"error":"{}"}}"#, e)),
+            }
+            return;
+        }
+        write_http(&mut stream, "404 Not Found", "application/json", r#"{"error":"Unknown MCP server"}"#);
+        return;
+    }
+
+    write_http(&mut stream, "404 Not Found", "application/json", r#"{"error":"Not found"}"#);
+}
+
+fn main() {
+    let home = env::var("HOME").unwrap_or_else(|_| "/data/user/0/com.agy/files".into());
+    let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", home));
+    let port: u16 = env::var("AGY_BRIDGE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8787);
+    let cdp_port: u16 = env::var("THORIUM_CDP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(9222);
+    let token = load_or_create_token(&home);
+
+    protect_from_oom();
+
+    let mut bridges = HashMap::new();
+    bridges.insert("thorium-devtools".into(), Mutex::new(StdioBridge::new(&format!("{}/bin/thorium-devtools-mcp", prefix))));
+    bridges.insert("thorium-superpowers".into(), Mutex::new(StdioBridge::new(&format!("{}/bin/thorium-superpowers-mcp-sh", prefix))));
+
+    let cfg = Arc::new(Config {
+        home, prefix, port, cdp_port, token,
+        started_at: Instant::now(),
+        bridges,
+    });
+
+    // Background idle-reaper thread (0.00% CPU, wakes once per 60s)
+    let cfg_reap = Arc::clone(&cfg);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(60));
+        for mtx in cfg_reap.bridges.values() {
+            if let Ok(mut b) = mtx.lock() {
+                b.reap_if_idle(600);
+            }
+        }
+    });
+
+    let listener = TcpListener::bind(format!("0.0.0.0:{}", port))
+        .expect("Failed to bind agy-bridged port");
+    eprintln!("[agy-bridged] v2.0 listening on 0.0.0.0:{} (PID {}, RSS {} KB)", port, std::process::id(), read_rss_kb());
+
+    for stream in listener.incoming().flatten() {
+        let c = Arc::clone(&cfg);
+        thread::spawn(move || handle_client(stream, c));
+    }
+}

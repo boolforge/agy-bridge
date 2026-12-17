@@ -122,14 +122,21 @@ start_gateway() {
     echo "[ok] MCP Gateway already healthy on :$MCP_PORT"
     return 0
   fi
-  setsid "$PREFIX_DIR/bin/node" "$BRIDGE_DIR/gateway.mjs" </dev/null >>"$GATEWAY_LOG" 2>&1 &
-  echo $! >"$GATEWAY_PID_FILE"
-  sleep 0.6
-  if is_port_open "$MCP_PORT"; then
-    echo "[ok] MCP Gateway started (PID $(cat "$GATEWAY_PID_FILE")) on :$MCP_PORT"
+  if [ -x "$PREFIX_DIR/bin/agy-bridged" ]; then
+    setsid "$PREFIX_DIR/bin/agy-bridged" </dev/null >>"$GATEWAY_LOG" 2>&1 &
   else
-    echo "[err] MCP Gateway failed to start. Check $GATEWAY_LOG"
+    setsid "$PREFIX_DIR/bin/node" "$BRIDGE_DIR/gateway.mjs" </dev/null >>"$GATEWAY_LOG" 2>&1 &
   fi
+  echo $! >"$GATEWAY_PID_FILE"
+  local i
+  for i in 1 2 3 4 5; do
+    if is_port_open "$MCP_PORT"; then
+      echo "[ok] MCP Gateway started (PID $(cat "$GATEWAY_PID_FILE")) on :$MCP_PORT"
+      return 0
+    fi
+    sleep 0.3
+  done
+  echo "[err] MCP Gateway failed to start. Check $GATEWAY_LOG"
 }
 
 start_tunnel() {
