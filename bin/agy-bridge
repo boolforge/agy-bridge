@@ -35,6 +35,12 @@ get_tailscale_ip() {
   echo "$ip"
 }
 
+get_tailscale_dns() {
+  local ip="${1:-$(get_tailscale_ip)}"
+  [ -z "$ip" ] && return 0
+  "$PREFIX_DIR/bin/node" -e "const d=require('dns');d.setServers(['100.100.100.100']);d.reverse(process.argv[1],(e,h)=>{if(!e&&h&&h[0])console.log(h[0].replace(/\.$/,''));});" "$ip" 2>/dev/null || true
+}
+
 get_lan_ip() {
   ip -4 addr show wlan0 2>/dev/null | awk '/inet / {split($2,a,"/"); print a[1]; exit}' || true
 }
@@ -221,8 +227,9 @@ show_status() {
 }
 
 generate_prompt() {
-  local ts_ip lan_ip tunnel_url token user_name base_url ts_url gist_id duck_domain
+  local ts_ip ts_dns ts_dns_url lan_ip tunnel_url token user_name base_url ts_url gist_id duck_domain duck_token
   ts_ip=$(get_tailscale_ip)
+  ts_dns=$(get_tailscale_dns "$ts_ip")
   lan_ip=$(get_lan_ip)
   tunnel_url=$(get_tunnel_url)
   token=$(get_token)
@@ -238,8 +245,12 @@ generate_prompt() {
 
   ts_url=""
   [ -n "$ts_ip" ] && ts_url="http://$ts_ip:$MCP_PORT"
+  ts_dns_url=""
+  [ -n "$ts_dns" ] && ts_dns_url="http://$ts_dns:$MCP_PORT"
 
-  if [ -n "$ts_url" ]; then
+  if [ -n "$ts_dns_url" ]; then
+    base_url="$ts_dns_url"
+  elif [ -n "$ts_url" ]; then
     base_url="$ts_url"
   elif [ -n "$tunnel_url" ]; then
     base_url="$tunnel_url"
@@ -253,7 +264,9 @@ generate_prompt() {
 You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` (lightweight MCP Gateway + Magisk Root Shell + Shizuku + Thorium Browser + ADB + SSH).
 
 ### 1. All Connection URLs & Credentials
-- **Tailscale Direct URL (primary, private)**: \`${ts_url:-not active}\`
+- **Tailscale MagicDNS URL (primary, permanent)**: \`${ts_dns_url:-not active}\`
+- **Tailscale MagicDNS Host**: \`${ts_dns:-not active}\`
+- **Tailscale Direct IP URL**: \`${ts_url:-not active}\`
 - **Tailscale IP**: \`${ts_ip:-not active}\`
 - **Cloudflare HTTPS Tunnel URL (NAT-safe fallback)**: \`${tunnel_url:-not active}\`
 - **DuckDNS Domain**: \`${duck_domain:-not configured}\`
