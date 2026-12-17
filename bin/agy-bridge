@@ -221,7 +221,7 @@ show_status() {
 }
 
 generate_prompt() {
-  local ts_ip lan_ip tunnel_url token user_name base_url gist_id
+  local ts_ip lan_ip tunnel_url token user_name base_url ts_url gist_id duck_domain
   ts_ip=$(get_tailscale_ip)
   lan_ip=$(get_lan_ip)
   tunnel_url=$(get_tunnel_url)
@@ -229,11 +229,18 @@ generate_prompt() {
   user_name=$(whoami)
   gist_id=""
   [ -f "$BEACON_GIST_FILE" ] && gist_id=$(cat "$BEACON_GIST_FILE")
+  duck_domain=""
+  if [ -f "$BRIDGE_DIR/duckdns.env" ]; then
+    duck_domain=$(awk -F= '/^DUCKDNS_DOMAIN=/{print $2 ".duckdns.org"}' "$BRIDGE_DIR/duckdns.env" 2>/dev/null || true)
+  fi
 
-  if [ -n "$tunnel_url" ]; then
+  ts_url=""
+  [ -n "$ts_ip" ] && ts_url="http://$ts_ip:$MCP_PORT"
+
+  if [ -n "$ts_url" ]; then
+    base_url="$ts_url"
+  elif [ -n "$tunnel_url" ]; then
     base_url="$tunnel_url"
-  elif [ -n "$ts_ip" ]; then
-    base_url="http://$ts_ip:$MCP_PORT"
   elif [ -n "$lan_ip" ]; then
     base_url="http://$lan_ip:$MCP_PORT"
   else
@@ -241,35 +248,75 @@ generate_prompt() {
   fi
 
   cat <<EOF
-You have full remote control of my Android device via \`agy-bridge\` (lightweight MCP Gateway + Root Shell + Thorium + ADB + SSH).
+You have full remote control of my Android device via \`agy-bridge\` (lightweight MCP Gateway + Magisk Root Shell + Thorium Browser + ADB + SSH).
 
-### Connection Details
-- **Primary Base URL**: \`$base_url\`
-- **Auth Token**: \`$token\`
-- **Auth Header**: \`Authorization: Bearer $token\` (or \`?token=$token\`)
+### 1. Connection Endpoints & Credentials
+- **Direct Tailscale URL (fastest, private)**: \`${ts_url:-not active}\`
+- **Public HTTPS Tunnel URL (NAT-safe fallback)**: \`${tunnel_url:-not active}\`
+- **DuckDNS Domain**: \`${duck_domain:-not configured}\`
 - **Tailscale IP**: \`${ts_ip:-not active}\`
 - **LAN IP**: \`${lan_ip:-not active}\`
-- **Private Locator Gist**: \`${gist_id:-none}\` (run \`gh gist view $gist_id\` if the IP/tunnel URL ever changes)
+- **Bearer Auth Token**: \`$token\`
+- **How to Authenticate**:
+  - Header (preferred): \`Authorization: Bearer $token\` (or \`X-API-Key: $token\`)
+  - Query param (for SSE/WebSocket/CDP): \`?token=$token\`
+- **Private Locator Gist (auto-updated)**: \`${gist_id:-none}\` (run \`gh gist view ${gist_id:-<GIST_ID>}\` if the IP or tunnel URL ever changes)
 
-### Endpoints
-1. **Health & Discovery**:
-   - \`GET $base_url/health\` (no auth)
-   - \`GET $base_url/info\` (auth)
-2. **MCP Servers (Streamable HTTP \`POST /mcp/<name>\` or Legacy SSE \`GET /sse/<name>?token=$token\`)**:
-   - \`$base_url/mcp/device\` — Tools: \`shell_exec\` (supports \`as_root: true\` for Magisk root), \`read_file\`, \`write_file\`, \`list_dir\`.
-   - \`$base_url/mcp/thorium-devtools\` — Full Chrome/Thorium DevTools MCP.
-   - \`$base_url/mcp/thorium-superpowers\` — Thorium tab management, extraction, cookies, raw CDP.
-3. **Direct Thorium CDP (HTTP + WebSocket)**:
-   - \`$base_url/cdp/json/version?token=$token\`
-4. **Direct Network (when on Tailscale or LAN)**:
-   - **SSH**: \`ssh -p $SSH_PORT $user_name@${ts_ip:-${lan_ip:-<DEVICE_IP>}}\`
-   - **ADB**: \`adb connect ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT\`
+### 2. MCP Servers (Streamable HTTP & Legacy SSE)
+All MCP servers work on BOTH the Tailscale URL (\`${ts_url:-$base_url}\`) and the HTTPS Tunnel URL (\`${tunnel_url:-$base_url}\`):
+- **Device Control & Root Shell**:
+  - Streamable HTTP: \`POST $base_url/mcp/device\`
+  - Legacy SSE: \`GET $base_url/sse/device?token=$token\`
+  - Tools:
+    - \`shell_exec({ command, cwd?, as_root?: true|false, timeout_ms? })\` — Set \`"as_root": true\` to run as **Magisk root (\`uid=0\`)** via \`/system/bin/su -c\`.
+    - \`read_file({ path, max_bytes? })\`
+    - \`write_file({ path, content })\`
+    - \`list_dir({ path })\`
+- **Thorium DevTools MCP** (browser automation, DOM, screenshots, network, console, extensions):
+  - \`POST $base_url/mcp/thorium-devtools\` | \`GET $base_url/sse/thorium-devtools?token=$token\`
+- **Thorium Superpowers MCP** (tabs, page extraction, cookies, raw CDP):
+  - \`POST $base_url/mcp/thorium-superpowers\` | \`GET $base_url/sse/thorium-superpowers?token=$token\`
+- **Direct Thorium CDP (HTTP + WebSocket)**:
+  - \`$base_url/cdp/json/version?token=$token\`
 
-### Resilience & Recovery Rules
-- Always check \`GET $base_url/health\` first. If unreachable, fetch the latest \`tunnel_url\` / \`tailscale_ip\` from Private Locator Gist \`${gist_id:-none}\`.
-- Use \`shell_exec\` with \`as_root: true\` to recover services, inspect logs, run backups, or manage Android (\`pm\`, \`am\`, \`input\`, \`dumpsys\`, \`logcat\`).
+### 3. Quick Test Examples (curl)
+- **Health check (no auth)**:
+  \`\`\`bash
+  curl -s $base_url/health
+  \`\`\`
+- **Run a Root command via MCP**:
+  \`\`\`bash
+  curl -s -X POST $base_url/mcp/device \\
+    -H "Authorization: Bearer $token" \\
+    -H "Content-Type: application/json" \\
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell_exec","arguments":{"command":"id && uname -a","as_root":true}}}'
+  \`\`\`
+
+### 4. Direct Network Access (Tailscale / LAN)
+- **ADB over TCP (with root via \`adb shell su -c ...\`):**
+  \`adb connect ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT\`
+- **SSH (key auth in \`~/.ssh/authorized_keys\`, user \`$user_name\`):**
+  \`ssh -p $SSH_PORT $user_name@${ts_ip:-${lan_ip:-<DEVICE_IP>}}\`
+
+### 5. Resilience & Android Rules
+- Check \`GET $base_url/health\` first. If unreachable, try the alternate URL (Tailscale vs Cloudflare Tunnel) or read the latest \`tunnel_url\` / \`tailscale_ip\` from Private Locator Gist \`${gist_id:-none}\`.
+- Use \`shell_exec\` with \`"as_root": true\` for system recovery, backups, package management (\`pm\`), activity control (\`am\`), input injection (\`input tap/swipe/text\`), \`dumpsys\`, and \`logcat\`.
 - On \`/storage/emulated/0\`, always invoke scripts explicitly (\`bash script.sh\`, \`python3 script.py\`) due to Android \`noexec\`.
 EOF
+}
+
+export_prompt() {
+  local out_file="/storage/emulated/0/Download/AGY_AGENT_PROMPT.md"
+  local tmp_file="$BRIDGE_DIR/AGENT_PROMPT.tmp"
+  generate_prompt >"$tmp_file"
+  cp "$tmp_file" "$BRIDGE_DIR/AGENT_PROMPT.md"
+  if [ -d "/storage/emulated/0/Download" ]; then
+    if ! cmp -s "$tmp_file" "$out_file" 2>/dev/null; then
+      cp "$tmp_file" "$out_file" 2>/dev/null || true
+      chmod 644 "$out_file" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$tmp_file"
 }
 
 case "${1:-status}" in
@@ -279,6 +326,11 @@ case "${1:-status}" in
     start_ssh
     start_adb_tcp
     [ "${1:-}" = "start" ] && sync_beacon
+    export_prompt
+    ;;
+  export-prompt)
+    export_prompt
+    echo "[ok] Exported to /storage/emulated/0/Download/AGY_AGENT_PROMPT.md"
     ;;
   stop)
     stop_all
