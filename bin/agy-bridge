@@ -332,14 +332,14 @@ EOF
 }
 
 export_prompt() {
-  local out_file="/storage/emulated/0/Download/MBCONNPROMPT.md"
-  local tmp_file="$BRIDGE_DIR/MBCONNPROMPT.tmp"
+  local out_file="/storage/emulated/0/Download/00_MBCONNPROMPT.md"
+  local tmp_file="$BRIDGE_DIR/00_MBCONNPROMPT.tmp"
   generate_prompt >"$tmp_file"
-  cp "$tmp_file" "$BRIDGE_DIR/MBCONNPROMPT.md"
+  cp "$tmp_file" "$BRIDGE_DIR/00_MBCONNPROMPT.md"
   if [ -d "/storage/emulated/0/Download" ]; then
     cp "$tmp_file" "$out_file" 2>/dev/null || true
     chmod 644 "$out_file" 2>/dev/null || true
-    rm -f "/storage/emulated/0/Download/AGY_AGENT_PROMPT.md" 2>/dev/null || true
+    rm -f "/storage/emulated/0/Download/AGY_AGENT_PROMPT.md" "/storage/emulated/0/Download/MBCONNPROMPT.md" 2>/dev/null || true
   fi
   rm -f "$tmp_file"
 }
@@ -355,7 +355,7 @@ case "${1:-status}" in
     ;;
   export-prompt)
     export_prompt
-    echo "[ok] Exported to /storage/emulated/0/Download/MBCONNPROMPT.md"
+    echo "[ok] Exported to /storage/emulated/0/Download/00_MBCONNPROMPT.md"
     ;;
   stop)
     stop_all
