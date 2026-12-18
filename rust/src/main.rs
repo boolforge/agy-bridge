@@ -362,12 +362,20 @@ fn load_or_create_token(home: &str) -> String {
 // ============================================================================
 const DEVICE_TOOLS_JSON: &str = r#"{"tools":[
 {"name":"shell_exec","description":"Execute any shell command on Android (normal, Magisk root via as_root:true, or Shizuku via as_shizuku:true).","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"as_root":{"type":"boolean"},"as_shizuku":{"type":"boolean"}},"required":["command"]}},
-{"name":"ui_tree","description":"[ClosePaw-rustified] Dump the live Android UI hierarchy XML (elements, text, resource-ids, bounds) via root uiautomator.","inputSchema":{"type":"object","properties":{"max_bytes":{"type":"number"}}}},
-{"name":"mobile_action","description":"[ClosePaw-rustified] Perform native Android UI input: tap, swipe, type_text, or keyevent (HOME, BACK, ENTER, RECENTS, POWER).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["tap","swipe","type_text","keyevent"]},"x":{"type":"number"},"y":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"duration_ms":{"type":"number"},"text":{"type":"string"},"key":{"type":"string"}},"required":["action"]}},
-{"name":"open_app","description":"[ClosePaw-rustified] Launch any Android app by package name (e.g. org.chromium.thorium, com.whatsapp).","inputSchema":{"type":"object","properties":{"package":{"type":"string"}},"required":["package"]}},
-{"name":"screen_capture","description":"[ClosePaw-rustified] Capture live Android screen to a PNG file via root screencap.","inputSchema":{"type":"object","properties":{"out_path":{"type":"string"}}}},
-{"name":"device_doctor","description":"[Shelly-rustified] Full instant self-diagnostic report: cgroup isolation, RSS KB, uptime, Thorium CDP, ADB, Tailscale, memory & battery.","inputSchema":{"type":"object","properties":{}}},
-{"name":"memory_note","description":"[ClosePaw-rustified] Read or append to persistent on-device agent memory (~/agy-bridge/memory.md).","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["read","append"]},"note":{"type":"string"}},"required":["op"]}},
+{"name":"ui_tree","description":"[ClosePaw] Dump live Android UI hierarchy XML via root uiautomator.","inputSchema":{"type":"object","properties":{"max_bytes":{"type":"number"}}}},
+{"name":"mobile_action","description":"[ClosePaw] Native Android UI input: tap, swipe, type_text, keyevent.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["tap","swipe","type_text","keyevent"]},"x":{"type":"number"},"y":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"duration_ms":{"type":"number"},"text":{"type":"string"},"key":{"type":"string"}},"required":["action"]}},
+{"name":"open_app","description":"[ClosePaw] Launch any Android app by package name.","inputSchema":{"type":"object","properties":{"package":{"type":"string"}},"required":["package"]}},
+{"name":"screen_capture","description":"[ClosePaw] Capture live Android screen to PNG via root screencap.","inputSchema":{"type":"object","properties":{"out_path":{"type":"string"}}}},
+{"name":"device_doctor","description":"[Shelly] Full self-diagnostic report: cgroup, RSS KB, uptime, battery, memory.","inputSchema":{"type":"object","properties":{}}},
+{"name":"memory_note","description":"[ClosePaw] Read/append persistent on-device agent memory (~/agy-bridge/memory.md).","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["read","append"]},"note":{"type":"string"}},"required":["op"]}},
+{"name":"packages","description":"Manage Android packages: list, force_stop, clear_data, install, uninstall, info.","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["list","force_stop","clear_data","install","uninstall","info"]},"target":{"type":"string"}},"required":["op"]}},
+{"name":"notify","description":"Read active Android notifications or post a status bar notification.","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["list","post"]},"title":{"type":"string"},"text":{"type":"string"}},"required":["op"]}},
+{"name":"net_info","description":"Live network forensics: IPs, routes, Tailscale, listening ports.","inputSchema":{"type":"object","properties":{}}},
+{"name":"process_ctl","description":"Inspect top processes, cgroups, or kill a PID via root.","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["top","ps","kill"]},"pid":{"type":"number"},"filter":{"type":"string"}},"required":["op"]}},
+{"name":"logcat_tail","description":"Read last N lines of Android logcat (optional grep filter).","inputSchema":{"type":"object","properties":{"lines":{"type":"number"},"filter":{"type":"string"}}}},
+{"name":"settings_ctl","description":"Get or put Android system/secure/global settings.","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["get","put"]},"ns":{"type":"string","enum":["system","secure","global"]},"key":{"type":"string"},"value":{"type":"string"}},"required":["op","ns","key"]}},
+{"name":"intent_send","description":"Fire an Android Activity or Broadcast intent via am.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["start","broadcast"]},"args":{"type":"string"}},"required":["kind","args"]}},
+{"name":"clipboard","description":"Get or set Android clipboard text.","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["get","set"]},"text":{"type":"string"}},"required":["op"]}},
 {"name":"read_file","description":"Read a text file from the Android device.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"number"}},"required":["path"]}},
 {"name":"write_file","description":"Write or overwrite a text file on the Android device.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
 {"name":"list_dir","description":"List files and directories at a given path.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
@@ -531,6 +539,89 @@ fn handle_device_mcp(cfg: &Config, req: &Json) -> Option<String> {
                     } else {
                         (false, fs::read_to_string(&mem_path).unwrap_or_default())
                     }
+                }
+                "packages" => {
+                    let op = args.and_then(|a| a.get("op")).and_then(|v| v.as_str()).unwrap_or("list");
+                    let t = args.and_then(|a| a.get("target")).and_then(|v| v.as_str()).unwrap_or("").replace('\'', "");
+                    let cmd = match op {
+                        "list" => if t.is_empty() { "pm list packages -3".into() } else { format!("pm list packages | grep -i '{}'", t) },
+                        "force_stop" => format!("am force-stop '{}'", t),
+                        "clear_data" => format!("pm clear '{}'", t),
+                        "install" => format!("pm install -r '{}'", t),
+                        "uninstall" => format!("pm uninstall '{}'", t),
+                        "info" => format!("dumpsys package '{}' | head -n 60", t),
+                        _ => String::new(),
+                    };
+                    if cmd.is_empty() { (true, "Invalid op".into()) }
+                    else { match run_root_cmd(&cmd) { Ok(s) => (false, s), Err(e) => (true, e) } }
+                }
+                "notify" => {
+                    let op = args.and_then(|a| a.get("op")).and_then(|v| v.as_str()).unwrap_or("list");
+                    let cmd = if op == "post" {
+                        let title = args.and_then(|a| a.get("title")).and_then(|v| v.as_str()).unwrap_or("agy-bridge").replace('\'', "");
+                        let text = args.and_then(|a| a.get("text")).and_then(|v| v.as_str()).unwrap_or("").replace('\'', "");
+                        format!("cmd notification post -t '{}' agy_tag '{}'", title, text)
+                    } else {
+                        "dumpsys notification --noredact | grep -E 'pkg=|android.title=|android.text=' | head -n 80".into()
+                    };
+                    match run_root_cmd(&cmd) { Ok(s) => (false, s), Err(e) => (true, e) }
+                }
+                "net_info" => {
+                    match run_root_cmd("ip -4 addr show | grep -E '^[0-9]+:|inet '; echo '---PORTS---'; ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null") {
+                        Ok(s) => (false, s), Err(e) => (true, e)
+                    }
+                }
+                "process_ctl" => {
+                    let op = args.and_then(|a| a.get("op")).and_then(|v| v.as_str()).unwrap_or("top");
+                    let cmd = match op {
+                        "top" => "top -b -n 1 | head -n 25".into(),
+                        "ps" => {
+                            let f = args.and_then(|a| a.get("filter")).and_then(|v| v.as_str()).unwrap_or("").replace('\'', "");
+                            if f.is_empty() { "ps -A -o PID,USER,RSS,NAME | head -n 60".into() }
+                            else { format!("ps -A -o PID,USER,RSS,NAME | grep -i '{}'", f) }
+                        }
+                        "kill" => {
+                            let p = args.and_then(|a| a.get("pid")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            format!("kill -9 {}", p)
+                        }
+                        _ => String::new(),
+                    };
+                    if cmd.is_empty() { (true, "Invalid op".into()) }
+                    else { match run_root_cmd(&cmd) { Ok(s) => (false, s), Err(e) => (true, e) } }
+                }
+                "logcat_tail" => {
+                    let n = args.and_then(|a| a.get("lines")).and_then(|v| v.as_u64()).unwrap_or(80).min(500);
+                    let f = args.and_then(|a| a.get("filter")).and_then(|v| v.as_str()).unwrap_or("").replace('\'', "");
+                    let cmd = if f.is_empty() { format!("logcat -d -t {}", n) } else { format!("logcat -d -t {} | grep -i '{}'", n, f) };
+                    match run_root_cmd(&cmd) { Ok(s) => (false, s), Err(e) => (true, e) }
+                }
+                "settings_ctl" => {
+                    let op = args.and_then(|a| a.get("op")).and_then(|v| v.as_str()).unwrap_or("get");
+                    let ns = args.and_then(|a| a.get("ns")).and_then(|v| v.as_str()).unwrap_or("global").replace('\'', "");
+                    let k = args.and_then(|a| a.get("key")).and_then(|v| v.as_str()).unwrap_or("").replace('\'', "");
+                    let cmd = if op == "put" {
+                        let v = args.and_then(|a| a.get("value")).and_then(|v| v.as_str()).unwrap_or("").replace('\'', "");
+                        format!("settings put '{}' '{}' '{}'", ns, k, v)
+                    } else {
+                        format!("settings get '{}' '{}'", ns, k)
+                    };
+                    match run_root_cmd(&cmd) { Ok(s) => (false, s), Err(e) => (true, e) }
+                }
+                "intent_send" => {
+                    let kind = args.and_then(|a| a.get("kind")).and_then(|v| v.as_str()).unwrap_or("start");
+                    let a = args.and_then(|a| a.get("args")).and_then(|v| v.as_str()).unwrap_or("");
+                    let cmd = if kind == "broadcast" { format!("am broadcast {}", a) } else { format!("am start {}", a) };
+                    match run_root_cmd(&cmd) { Ok(s) => (false, s), Err(e) => (true, e) }
+                }
+                "clipboard" => {
+                    let op = args.and_then(|a| a.get("op")).and_then(|v| v.as_str()).unwrap_or("get");
+                    let cmd = if op == "set" {
+                        let t = args.and_then(|a| a.get("text")).and_then(|v| v.as_str()).unwrap_or("").replace('\'', "'\\''");
+                        format!("cmd clipboard set '{}'", t)
+                    } else {
+                        "cmd clipboard get".into()
+                    };
+                    match run_root_cmd(&cmd) { Ok(s) => (false, s), Err(e) => (true, e) }
                 }
                 "read_file" => {
                     let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("");
@@ -841,44 +932,20 @@ fn main() {
         bridges,
     });
 
-    // Background idle-reaper thread (64KB stack, 0.00% CPU, wakes once per 60s)
-    let cfg_reap = Arc::clone(&cfg);
-    let _ = thread::Builder::new().name("reaper".into()).stack_size(64 * 1024).spawn(move || loop {
-        thread::sleep(Duration::from_secs(60));
-        for mtx in cfg_reap.bridges.values() {
-            if let Ok(mut b) = mtx.lock() {
-                b.reap_if_idle(600);
-            }
-        }
-    });
-
-    // Bounded fixed-size worker pool (4 threads x 128KB stack = O(1) deterministic RAM)
-    let (tx, rx) = mpsc::sync_channel::<TcpStream>(32);
-    let rx = Arc::new(Mutex::new(rx));
-    for i in 0..WORKER_COUNT {
-        let rx_c = Arc::clone(&rx);
-        let cfg_c = Arc::clone(&cfg);
-        let _ = thread::Builder::new()
-            .name(format!("w{}", i))
-            .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || loop {
-                let stream = {
-                    let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.recv()
-                };
-                match stream {
-                    Ok(s) => handle_client(s, Arc::clone(&cfg_c)),
-                    Err(_) => break,
-                }
-            });
-    }
-
     let listener = TcpListener::bind(format!("0.0.0.0:{}", cfg.port))
         .expect("Failed to bind agy-bridged port");
-    eprintln!("[agy-bridged] v3.0 listening on 0.0.0.0:{} (PID {}, RSS {} KB, {} workers)", cfg.port, std::process::id(), read_rss_kb(), WORKER_COUNT);
+    let mut last_reap = Instant::now();
+    eprintln!("[agy-bridged] v5.0 single-thread apex listening on 0.0.0.0:{} (PID {}, RSS {} KB)", cfg.port, std::process::id(), read_rss_kb());
 
     for stream in listener.incoming().flatten() {
-        // Non-blocking backpressure: drop excess burst cleanly instead of OOMing
-        let _ = tx.try_send(stream);
+        handle_client(stream, Arc::clone(&cfg));
+        if last_reap.elapsed() >= Duration::from_secs(60) {
+            last_reap = Instant::now();
+            for mtx in cfg.bridges.values() {
+                if let Ok(mut b) = mtx.lock() {
+                    b.reap_if_idle(600);
+                }
+            }
+        }
     }
 }
