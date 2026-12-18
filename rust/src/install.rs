@@ -90,26 +90,6 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>, quiet: bool) -> boo
     }
 }
 
-/// The environment of the phone: the prefix of the app and the paths.
-fn phone_env(root: &str, state: &str, prefix: &str) -> Vec<(String, String)> {
-    let bin = format!("{}/bin", prefix);
-    vec![
-        ("AGY_BRIDGE_ROOT".to_string(), root.to_string()),
-        ("AGY_BRIDGE_STATE".to_string(), state.to_string()),
-        ("HOME".to_string(), state.to_string()),
-        ("PREFIX".to_string(), prefix.to_string()),
-        ("LD_LIBRARY_PATH".to_string(), format!("{}/lib", prefix)),
-        (
-            "PATH".to_string(),
-            format!(
-                "{}:/system/bin:/vendor/bin:/sbin:/bin:/usr/bin:{}",
-                bin,
-                env::var("PATH").unwrap_or_default()
-            ),
-        ),
-    ]
-}
-
 /// The first line of a file.
 /// A minimal HTTP GET (no TLS): the local health of the bridge.
 fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {

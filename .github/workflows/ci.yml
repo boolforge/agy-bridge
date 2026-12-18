@@ -52,6 +52,11 @@ jobs:
           # of Rust) and it runs on Android.  The NDK build is done too, when
           # the runner has the NDK.
           rustup target add aarch64-unknown-linux-musl
+          # the musl target links with rust-lld and its own libc: no cross
+          # gcc and no NDK (the linker of the host would say "file in wrong
+          # format").
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+          export RUSTFLAGS="-C link-self-contained=yes"
           cargo build --release --target aarch64-unknown-linux-musl --manifest-path rust/Cargo.toml
           mkdir -p dist
           cp rust/target/aarch64-unknown-linux-musl/release/agy-bridged dist/agy-bridged-android-arm64
