@@ -13,8 +13,8 @@ fn say(msg: &str) {
 /// The environment of the components.
 fn env_of(root: &str, state: &str, prefix: &str, app_runtime: &str) -> Vec<(String, String)> {
     vec![
-        ("AGY_BRIDGE_ROOT".to_string(), root.to_string()),
-        ("AGY_BRIDGE_STATE".to_string(), state.to_string()),
+        ("MB_BRIDGE_ROOT".to_string(), root.to_string()),
+        ("MB_BRIDGE_STATE".to_string(), state.to_string()),
         ("HOME".to_string(), state.to_string()),
         ("PREFIX".to_string(), prefix.to_string()),
         ("LD_LIBRARY_PATH".to_string(), format!("{}/lib", prefix)),
@@ -30,7 +30,7 @@ fn env_of(root: &str, state: &str, prefix: &str, app_runtime: &str) -> Vec<(Stri
 
 /// The daemon of the bridge (it IS the MCP gateway and the CDP proxy).
 pub fn start_daemon(root: &str, state: &str, prefix: &str, app_runtime: &str) -> bool {
-    let daemon = format!("{}/bin/agy-bridged", prefix);
+    let daemon = format!("{}/bin/mb-bridge", prefix);
     if !Path::new(&daemon).exists() {
         say("the daemon is not installed");
         return false;
@@ -129,7 +129,7 @@ fn extract_url(text: &str) -> Option<String> {
 /// The ssh of the phone (dropbear, 2 MB of RAM), with the keys of the owner.
 pub fn start_ssh(root: &str, state: &str, prefix: &str, app_runtime: &str) -> bool {
     let _ = (root, state);
-    let port: u16 = std::env::var("AGY_SSH_PORT")
+    let port: u16 = std::env::var("MB_SSH_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8022);
@@ -195,7 +195,7 @@ pub fn write_card(root: &str, state: &str, url: &str, token: &str, ssh_port: u16
     let _ = root;
     let ip = lan_ip();
     let card = format!(
-        r#"# ANDROID ROOT BRIDGE (`agy-bridged`, native, `https://github.com/boolforge/agy-bridge`)
+        r#"# ANDROID ROOT BRIDGE (`mb-bridge`, native, `https://github.com/boolforge/mb-bridge`)
 
 ## Connect
 - Tunnel: `{url}`

@@ -267,7 +267,7 @@ pub fn http_get(path: &str, timeout: Duration) -> Result<String, String> {
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: chrome_devtools_remote\r\nUser-Agent: agy-bridged\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: chrome_devtools_remote\r\nUser-Agent: mb-bridge\r\nConnection: close\r\n\r\n",
         path
     );
     stream

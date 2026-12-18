@@ -6,7 +6,7 @@
 //! the attestation of the hardware.  So this profile measures EXACTLY that,
 //! from the system, as root:
 //!
-//!   agy-bridged profile
+//!   mb-bridge profile
 //!
 //! It writes a JSON report and prints the verdict: which of those signals a
 //! banking app can read TODAY on this phone.
@@ -205,7 +205,7 @@ pub fn run(args: &[String]) -> i32 {
         .iter()
         .find(|a| a.starts_with("--out="))
         .map(|a| a[6..].to_string())
-        .unwrap_or_else(|| "/data/local/tmp/agy-profile.json".to_string());
+        .unwrap_or_else(|| "/data/local/tmp/mb-profile.json".to_string());
     let quiet = args.iter().any(|a| a == "--quiet");
 
     let props = properties();

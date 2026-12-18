@@ -2,7 +2,7 @@
 //!
 //! ONE command puts the whole bridge in the phone:
 //!
-//!     agy-bridged install
+//!     mb-bridge install
 //!
 //! It does, and it VERIFIES every step:
 //!   1. the environment (root, the private dir of the app, the prefix)
@@ -35,8 +35,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const DEFAULT_BRANCH: &str = "feature/thorium-always-on";
-const DEFAULT_REPO: &str = "https://github.com/boolforge/agy-bridge.git";
-const DEFAULT_SRC: &str = "/data/local/tmp/agy-autoinstall";
+const DEFAULT_REPO: &str = "https://github.com/boolforge/mb-bridge.git";
+const DEFAULT_SRC: &str = "/data/local/tmp/mb-autoinstall";
 const THORIUM_SCRIPTS: [&str; 7] = [
     "thorium-cdp-ctl",
     "thorium-cdp-bridge",
@@ -99,7 +99,7 @@ fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<Stri
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: agy-bridged\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: mb-bridge\r\nConnection: close\r\n\r\n",
         path, addr
     );
     stream.write_all(request.as_bytes()).ok()?;
@@ -126,7 +126,7 @@ fn write_hook(path: &Path, body: &str) -> bool {
 fn hook_bridge(root: &str, state: &str, prefix: &str) -> String {
     format!(
         r#"#!/system/bin/sh
-# Auto-start agy-bridge on Android boot (independent of the Antigravity app).
+# Auto-start mb-bridge on Android boot (independent of the Antigravity app).
 # It waits for the boot AND for the network: at the boot there is none, and a
 # connector that starts without it dies (measured 2026-12-18 on the SM-G998B).
 # The bridge lives in the PRIVILEGED tree of the root: {root}
@@ -139,10 +139,10 @@ while [ "$i" -lt 30 ]; do
   sleep 5
 done
 am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver >/dev/null 2>&1 || true
-AGY_BRIDGE_ROOT={root} AGY_BRIDGE_STATE={state} HOME={state} PREFIX={prefix} \
+MB_BRIDGE_ROOT={root} MB_BRIDGE_STATE={state} HOME={state} PREFIX={prefix} \
 LD_LIBRARY_PATH={prefix}/lib \
 PATH={prefix}/bin:/system/bin:/vendor/bin \
-  {prefix}/bin/agy-bridge start >/dev/null 2>&1 &
+  {prefix}/bin/mb-bridge start >/dev/null 2>&1 &
 "#
     )
 }
@@ -163,9 +163,9 @@ while true; do
   url=$(cat "$URL_FILE" 2>/dev/null)
   if [ -z "$pid" ] || [ -z "$url" ]; then
     echo "$(date -u +%FT%TZ) the connector is down: it is restarted" >>"$LOG" 2>/dev/null
-    AGY_BRIDGE_ROOT={root} AGY_BRIDGE_STATE={state} HOME={state} PREFIX={prefix} \
+    MB_BRIDGE_ROOT={root} MB_BRIDGE_STATE={state} HOME={state} PREFIX={prefix} \
     LD_LIBRARY_PATH={prefix}/lib PATH={prefix}/bin:/system/bin:/vendor/bin \
-      {prefix}/bin/agy-bridge start >/dev/null 2>&1
+      {prefix}/bin/mb-bridge start >/dev/null 2>&1
   fi
 done
 "#
@@ -180,15 +180,15 @@ pub fn run(args: &[String]) -> i32 {
     // the bridge dies, and a root script inside an app-owned dir is a hole).
     // The runtime of the app is only READ: the interpreters and the
     // toolchain of the build.
-    let root = env::var("AGY_BRIDGE_ROOT").unwrap_or_else(|_| "/data/adb/agy-bridge".to_string());
-    let state = env::var("AGY_BRIDGE_STATE").unwrap_or_else(|_| format!("{}/state", root));
+    let root = env::var("MB_BRIDGE_ROOT").unwrap_or_else(|_| "/data/adb/mb-bridge".to_string());
+    let state = env::var("MB_BRIDGE_STATE").unwrap_or_else(|_| format!("{}/state", root));
     let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", root));
     let bin = format!("{}/bin", prefix);
     // The runtime of the app is NOT a dependency of the bridge: it lives in
     // the privileged tree of the root and everything it needs is given by
     // path.  (The runtime of the app is only an OPTIONAL source of the
     // binaries, and the installer says so when it uses it.)
-    let app_runtime = env::var("AGY_APP_RUNTIME").unwrap_or_default();
+    let app_runtime = env::var("MB_APP_RUNTIME").unwrap_or_default();
     let _ = fs::create_dir_all(&bin);
     let _ = fs::create_dir_all(&state);
     let _ = fs::create_dir_all(format!("{}/lib", prefix));
@@ -227,7 +227,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--help" | "-h" => {
                 println!(
-                    "agy-bridged install [--binary <path>] [--connector <path>] [--sshd <path>] [--eager]"
+                    "mb-bridge install [--binary <path>] [--connector <path>] [--sshd <path>] [--eager]"
                 );
                 return 0;
             }
@@ -241,7 +241,7 @@ pub fn run(args: &[String]) -> i32 {
     // 1. the environment
     if uid() != Some(0) {
         warn("this installer needs root: run it as");
-        println!("    su -c '{} install'", format!("{}/agy-bridged", bin));
+        println!("    su -c '{} install'", format!("{}/mb-bridge", bin));
         return 1;
     }
     if !Path::new(&app_runtime).is_dir() {
@@ -259,7 +259,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     // The token and the id of the gist MUST NOT change (the fleet
     // authenticates with the token): they are carried over.
-    let old_state = env::var("AGY_OLD_STATE").unwrap_or_else(|_| "/data/user/0/com.agy/files/agy-bridge".to_string());
+    let old_state = env::var("MB_OLD_STATE").unwrap_or_else(|_| "/data/user/0/com.agy/files/agy-bridge".to_string());
     let mut carried = 0;
     for name in ["token", "beacon_gist_id", "memory.md"] {
         let from = format!("{}/{}", old_state, name);
@@ -313,7 +313,7 @@ pub fn run(args: &[String]) -> i32 {
         warn(format!("the binary is not there: {}", source_binary));
         return 1;
     }
-    let dest = PathBuf::from(&bin).join("agy-bridged");
+    let dest = PathBuf::from(&bin).join("mb-bridge");
     if fs::copy(&source_binary, &dest).is_ok() {
         set_mode(&dest, 0o755);
         say(&format!("the daemon is installed in {}", dest.display()));
@@ -353,8 +353,8 @@ pub fn run(args: &[String]) -> i32 {
     // 5. the boot hooks
     let service_d = PathBuf::from("/data/adb/service.d");
     if fs::create_dir_all(&service_d).is_ok() {
-        let hook = service_d.join("99-agy-bridge.sh");
-        let watch = service_d.join("98-agy-tunnel-watch.sh");
+        let hook = service_d.join("99-mb-bridge.sh");
+        let watch = service_d.join("98-mb-tunnel-watch.sh");
         if write_hook(&hook, &hook_bridge(&root, &state, &prefix)) {
             say("the boot hook of the bridge is installed");
         } else {
@@ -367,9 +367,9 @@ pub fn run(args: &[String]) -> i32 {
         }
         // the old hook was named .b64: service.d only runs what ends in .sh, so
         // it never ran.  It is retired into the backup, never deleted.
-        let old = service_d.join("98-agy-tunnel-watch.sh.b64");
+        let old = service_d.join("98-mb-tunnel-watch.sh.b64");
         if old.exists() {
-            let _ = fs::copy(&old, backups.join("98-agy-tunnel-watch.sh.b64"));
+            let _ = fs::copy(&old, backups.join("98-mb-tunnel-watch.sh.b64"));
             let _ = fs::remove_file(&old);
             say("the old hook (.b64, it never ran) is retired into the backup");
         }
@@ -406,10 +406,10 @@ pub fn run(args: &[String]) -> i32 {
     std::thread::sleep(Duration::from_secs(10));
     say("the verification of the phone:");
     match http_get("127.0.0.1", 8787, "/health", Duration::from_secs(10)) {
-        Some(body) if body.contains("agy-bridged") => {
+        Some(body) if body.contains("mb-bridge") => {
             let line = body
                 .lines()
-                .find(|l| l.contains("agy-bridged"))
+                .find(|l| l.contains("mb-bridge"))
                 .unwrap_or("")
                 .trim()
                 .to_string();

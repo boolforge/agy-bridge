@@ -51,15 +51,15 @@ fn mcp(path: &str, message: &str, token: &str) -> String {
 
 #[test]
 fn smoke() {
-    let home = std::env::temp_dir().join(format!("agy-smoke-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("mb-smoke-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&home);
     let state = home.join("state");
-    let bin = env!("CARGO_BIN_EXE_agy-bridged");
+    let bin = env!("CARGO_BIN_EXE_mb-bridge");
 
     let mut child: Child = Command::new(bin)
-        .env("AGY_BRIDGE_PORT", PORT.to_string())
+        .env("MB_BRIDGE_PORT", PORT.to_string())
         .env("THORIUM_CDP_PORT", CDP_PORT.to_string())
-        .env("AGY_BRIDGE_STATE", state.to_string_lossy().to_string())
+        .env("MB_BRIDGE_STATE", state.to_string_lossy().to_string())
         .env("HOME", home.to_string_lossy().to_string())
         .env("PREFIX", home.join("usr").to_string_lossy().to_string())
         .stdout(Stdio::null())
@@ -76,7 +76,7 @@ fn smoke() {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    assert!(health.contains("agy-bridged"), "the health does not answer: {}", health);
+    assert!(health.contains("mb-bridge"), "the health does not answer: {}", health);
     assert!(health.contains("\"cdp_socket\""), "the health has no cdp_socket");
     assert!(health.contains("\"cdp_ok\""), "the health has no cdp_ok");
     println!("health: {}", health);
