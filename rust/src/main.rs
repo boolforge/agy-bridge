@@ -1,6 +1,8 @@
 //! agy-bridged v2.0 — Ultra-lightweight (<2MB RSS), zero-dependency Rust MCP Gateway,
 //! Root/Shizuku Device Controller, Thorium CDP Proxy & Self-Healing Android Supervisor.
 
+mod install;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -1042,6 +1044,12 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 }
 
 fn main() {
+    // The installer is a subcommand of the daemon: one binary, zero
+    // dependencies, and no shell script in the tree.
+    let argv: Vec<String> = env::args().collect();
+    if argv.len() > 1 && argv[1] == "install" {
+        std::process::exit(install::run(&argv[2..]));
+    }
     let home = env::var("HOME").unwrap_or_else(|_| "/data/user/0/com.agy/files".into());
     let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", home));
     let port: u16 = env::var("AGY_BRIDGE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8787);
