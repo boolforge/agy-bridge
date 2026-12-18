@@ -362,66 +362,30 @@ generate_prompt() {
   fi
 
   cat <<EOF
-You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` (417 KB native Rust \`agy-bridged\` v2.0, ~3.5 MB RSS, OOM-protected \`-1000\`, Magisk Root Shell, Shizuku, Thorium Browser, ADB & SSH).
+# ANDROID ROOT BRIDGE (\`agy-bridged\` v5.6 | 0::/ root cgroup | \`https://github.com/boolforge/agy-bridge\`)
+Updated: \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`
 
-- **Last Verified (UTC)**: \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`
-- **Source Code Repository**: \`https://github.com/boolforge/agy-bridge\` (public, zero secrets; contains \`rust/src/main.rs\`, \`gateway.mjs\`, \`bin/agy-bridge\`)
+## Connect
+- Tailscale: \`${ts_dns_url:-none}\` | IP: \`${ts_ip:-none}\`
+- Tunnel (NAT): \`${tunnel_url:-none}\`
+- DuckDNS: \`${duck_domain:-none}\` | Token: \`${duck_token:-none}\`
+- Auth: \`Authorization: Bearer $token\` (or \`?token=$token\`)
+- Gist Beacon: \`${gist_id:-none}\` (\`gh gist view ${gist_id:-<id>}\` if URL changes)
+- ADB: \`adb connect ${ts_ip:-${lan_ip:-<IP>}}:$ADB_PORT\` (root: \`adb shell su -c ...\`)
+- SSH: \`ssh -p $SSH_PORT $user_name@${ts_dns:-${ts_ip:-<IP>}}\` (keys: \`$SSH_DIR/authorized_keys\`)
+$(if [ -f "$BRIDGE_DIR/agent_id_ed25519" ]; then printf "\n\`\`\`\n%s\n\`\`\`\n" "$(cat "$BRIDGE_DIR/agent_id_ed25519")"; fi)
 
-### 1. All Connection URLs & Credentials
-- **Tailscale MagicDNS URL (primary, permanent)**: \`${ts_dns_url:-not active}\`
-- **Tailscale MagicDNS Host**: \`${ts_dns:-not active}\`
-- **Tailscale Direct IP URL**: \`${ts_url:-not active}\`
-- **Tailscale IP**: \`${ts_ip:-not active}\`
-- **Cloudflare HTTPS Tunnel URL (NAT-safe fallback)**: \`${tunnel_url:-not active}\`
-- **DuckDNS Domain**: \`${duck_domain:-not configured}\`
-- **DuckDNS Update Token**: \`${duck_token:-not configured}\`
-- **LAN IP**: \`${lan_ip:-not active}\`
-- **Unified MCP / HTTP / CDP Auth Token**: \`$token\`
-  - Header (preferred): \`Authorization: Bearer $token\` (or \`X-API-Key: $token\`)
-  - Query param (SSE / WebSocket / CDP): \`?token=$token\`
-- **SSH User**: \`$user_name\` | **SSH Port**: \`$SSH_PORT\` | **Authorized Keys**: \`$SSH_DIR/authorized_keys\`
-- **ADB over TCP**: \`${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT\`
-- **Private Locator Gist (auto-updated)**: \`${gist_id:-none}\` (\`gh gist view ${gist_id:-<GIST_ID>}\`)
+## Endpoints (work on Tailscale & Tunnel)
+- \`GET $base_url/health\` (no auth) | \`GET $base_url/info\`
+- \`POST $base_url/mcp/device\` (JSON-RPC 2.0, 19 native tools):
+  \`shell_exec(command,cwd?,as_root?,as_shizuku?)\`, \`ui_tree\`, \`mobile_action(tap|swipe|type_text|keyevent)\`, \`open_app\`, \`screen_capture\`, \`device_doctor\`, \`memory_note(read|append)\`, \`packages\`, \`notify\`, \`net_info\`, \`process_ctl\`, \`logcat_tail\`, \`settings_ctl\`, \`intent_send\`, \`clipboard\`, \`read_file\`, \`write_file\`, \`list_dir\`, \`device_stats\`
+- \`POST $base_url/mcp/thorium-devtools\` | \`POST $base_url/mcp/thorium-superpowers\`
+- \`$base_url/cdp/json/version?token=$token\` (Thorium CDP HTTP+WS, auto-heals)
 
-### 2. How to Access ROOT (\`uid=0\`, Magisk) via ANY Method
-1. **Via MCP Gateway (works over Tailscale AND Cloudflare HTTPS)**:
-   Call \`POST $base_url/mcp/device\` with tool \`shell_exec\` and \`"as_root": true\`:
-   \`\`\`bash
-   curl -s -X POST $base_url/mcp/device \\
-     -H "Authorization: Bearer $token" \\
-     -H "Content-Type: application/json" \\
-     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell_exec","arguments":{"command":"id && whoami","as_root":true}}}'
-   \`\`\`
-2. **Via ADB over Tailscale**:
-   \`\`\`bash
-   adb connect ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT
-   adb -s ${ts_ip:-${lan_ip:-<DEVICE_IP>}}:$ADB_PORT shell su -c "id"
-   \`\`\`
-3. **Via SSH over Tailscale** (user \`$user_name\`, port \`$SSH_PORT\`):
-   \`\`\`bash
-   ssh -i agent_id_ed25519 -p $SSH_PORT -o StrictHostKeyChecking=no $user_name@${ts_dns:-${ts_ip:-${lan_ip:-<DEVICE_IP>}}} "su -c 'id'"
-   \`\`\`
-   $(if [ -f "$BRIDGE_DIR/agent_id_ed25519" ]; then printf "\n   **SSH Private Key (\`agent_id_ed25519\`, \`chmod 600\`)**:\n   \`\`\`\n%s\n   \`\`\`\n" "$(cat "$BRIDGE_DIR/agent_id_ed25519")"; fi)
-4. **Via Shizuku (\`uid=2000\`, no root needed)**:
-   Run \`rish -c "<command>"\` inside \`shell_exec\`, ADB, or SSH.
-
-### 3. MCP Servers & Thorium CDP
-All work on BOTH \`${ts_dns_url:-${ts_url:-$base_url}}\` (Tailscale) and \`${tunnel_url:-$base_url}\` (Cloudflare HTTPS):
-- **Device MCP** (19 native Rust tools: \`shell_exec\` w/ \`as_root\` & \`as_shizuku\`, \`ui_tree\`, \`mobile_action\`, \`open_app\`, \`screen_capture\`, \`device_doctor\`, \`memory_note\`, \`packages\`, \`notify\`, \`net_info\`, \`process_ctl\`, \`logcat_tail\`, \`settings_ctl\`, \`intent_send\`, \`clipboard\`, \`read_file\`, \`write_file\`, \`list_dir\`, \`device_stats\`):
-  - Streamable HTTP: \`POST $base_url/mcp/device\`
-- **Thorium DevTools MCP** (browser automation, DOM, screenshots, network, console, extensions):
-  - \`POST $base_url/mcp/thorium-devtools\`
-- **Thorium Superpowers MCP** (tabs, page extraction, cookies, raw CDP):
-  - \`POST $base_url/mcp/thorium-superpowers\`
-- **Direct Thorium CDP (HTTP + WebSocket, auto-heals if down)**:
-  - \`$base_url/cdp/json/version?token=$token\`
-
-### 4. Architecture, Resilience & Agent Recommendations
-- **Self-Healing Stack**: \`agy-bridged\` v5.2 (Rust, ~438 KB binary, ~0.76 MB PSS, **root cgroup \`0::/\`**, \`oom_score_adj=-1000\`, zero-blocking 64KB offload, 10k-fuzz verified) + \`cloudflared\` (root cgroup \`0::/\`) + Magisk \`/data/adb/service.d/99-agy-bridge.sh\` boot hook.
-- **First Step**: Always verify \`GET $base_url/health\` (no auth). If unreachable, try the alternate URL (Tailscale MagicDNS vs Cloudflare Tunnel) or fetch the latest locator JSON from Private Gist \`${gist_id:-none}\`.
-- **Recovery / Backups / Experiments**: Use \`shell_exec\` with \`"as_root": true\` for \`pm\`, \`am\`, \`input\`, \`dumpsys\`, \`logcat\`, backups, or restarting services (\`agy-bridge restart\`).
-- **Android \`noexec\` Rule**: On \`/storage/emulated/0\`, always invoke scripts explicitly (\`bash script.sh\`, \`python3 script.py\`).
-- **Security**: Never commit \`token\`, \`duckdns.env\`, \`agent_id_ed25519\`, or \`MBCONNPROMPT.md\` to GitHub.
+## Rules
+- Root (\`uid=0\`): \`shell_exec\` with \`"as_root":true\`, \`adb shell su -c\`, \`ssh ... "su -c ..."\`, or Shizuku \`"as_shizuku":true\`.
+- \`/storage/emulated/0\` is \`noexec\`: run \`bash script.sh\` / \`python3 script.py\`.
+- Never commit secrets/tokens to GitHub.
 EOF
 }
 
