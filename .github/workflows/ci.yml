@@ -45,30 +45,38 @@ jobs:
           fi
           echo "the tree is 100% Rust"
 
-      - name: the Android binary (the phone never builds anything)
+      - name: the binary for the phone (the phone never builds anything)
+        run: |
+          # The static musl build does NOT need the NDK: it is a self
+          # contained ELF (the linker and the libc are inside the toolchain
+          # of Rust) and it runs on Android.  The NDK build is done too, when
+          # the runner has the NDK.
+          rustup target add aarch64-unknown-linux-musl
+          cargo build --release --target aarch64-unknown-linux-musl --manifest-path rust/Cargo.toml
+          mkdir -p dist
+          cp rust/target/aarch64-unknown-linux-musl/release/agy-bridged dist/agy-bridged-android-arm64
+          echo "the musl build is the one that is published"
+          file dist/agy-bridged-android-arm64 || true
+
+      - name: the binary for the phone, with the NDK (when the runner has it)
+        continue-on-error: true
         run: |
           SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
-          SDKMANAGER=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          SDKMANAGER=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses >/dev/null || true
             "$SDKMANAGER" "ndk;27.2.12479018" >/dev/null || true
           fi
-          NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | tail -1)
+          NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | tail -1 || true)
           if [ -z "$NDK" ]; then
-            echo "::error::there is no NDK in the runner"
-            exit 1
+            echo "there is no NDK in the runner: the musl build is the one"
+            exit 0
           fi
-          echo "the NDK is $NDK"
-          # the linker and the PATH have to be in THIS step: the GITHUB_ENV
-          # writes only reach the NEXT one, and without them cargo links with
-          # the linker of the host ("file in wrong format").
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           WRAPPER=$(ls "$BIN"/aarch64-linux-android*clang 2>/dev/null | head -1 || true)
           if [ -n "$WRAPPER" ]; then
             LINKER="$WRAPPER"
           else
-            # the NDK 30 does not ship the plain wrapper: the unified clang
-            # with the target is used through a script of ours.
             LINKER="$RUNNER_TEMP/aarch64-linker"
             cat > "$LINKER" <<EOL
 #!/bin/sh
@@ -76,14 +84,11 @@ exec "$BIN/clang" --target=aarch64-linux-android21 "\$@"
 EOL
             chmod +x "$LINKER"
           fi
-          echo "the linker is $LINKER"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
           export PATH="$BIN:$PATH"
           rustup target add aarch64-linux-android
           cargo build --release --target aarch64-linux-android --manifest-path rust/Cargo.toml
-          mkdir -p dist
-          cp rust/target/aarch64-linux-android/release/agy-bridged dist/agy-bridged-android-arm64
-          ( cd dist && sha256sum agy-bridged-android-arm64 > SHA256SUMS )
+          cp rust/target/aarch64-linux-android/release/agy-bridged dist/agy-bridged-android-ndk-arm64
           ls -l dist
 
       - name: publish the Android binary
