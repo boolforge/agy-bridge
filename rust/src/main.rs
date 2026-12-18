@@ -348,6 +348,26 @@ fn protect_from_oom() {
     let _ = fs::write("/proc/self/oom_score_adj", "-1000");
 }
 
+/// Where the state of the bridge lives.
+///
+/// The privileged tree of the root (/data/adb/agy-bridge/state) is the
+/// default: the bridge does NOT live in the private dir of the app.  When that
+/// tree cannot be created (a CI runner, a device without /data/adb) the state
+/// falls back to the home, so the daemon always starts.
+fn resolve_state(root: &str, home: &str) -> String {
+    if let Ok(s) = env::var("AGY_BRIDGE_STATE") {
+        let _ = fs::create_dir_all(&s);
+        return s;
+    }
+    let privileged = format!("{}/state", root);
+    if fs::create_dir_all(&privileged).is_ok() {
+        return privileged;
+    }
+    let fallback = format!("{}/agy-bridge/state", home);
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
 /// The state used to live in the private dir of the app.  The token and the
 /// id of the gist MUST NOT change (the fleet authenticates with the token), so
 /// they are carried over to the privileged tree.
@@ -1087,10 +1107,9 @@ fn main() {
     // The privileged tree of the root: the bridge lives there, NOT in the
     // private dir of the app.
     let root = env::var("AGY_BRIDGE_ROOT").unwrap_or_else(|_| "/data/adb/agy-bridge".into());
-    let state = env::var("AGY_BRIDGE_STATE").unwrap_or_else(|_| format!("{}/state", root));
-    let _ = fs::create_dir_all(&state);
+    let home = env::var("HOME").unwrap_or_else(|_| "/data/user/0/com.agy/files".into());
+    let state = resolve_state(&root, &home);
     migrate_state(&state);
-    let home = env::var("HOME").unwrap_or_else(|_| state.clone());
     let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", root));
     let token = load_or_create_token(&state);
 

@@ -13,6 +13,7 @@ HOME_DIR=$(mktemp -d)
 [ -x "$BIN" ] || { echo "missing $BIN (cargo build --release --manifest-path rust/Cargo.toml)"; exit 1; }
 
 AGY_BRIDGE_PORT=$PORT THORIUM_CDP_PORT=$CDP HOME=$HOME_DIR PREFIX=$HOME_DIR/usr \
+AGY_BRIDGE_STATE=$HOME_DIR/state \
   "$BIN" >"$HOME_DIR/log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null || true' EXIT
@@ -22,7 +23,7 @@ for _ in $(seq 1 30); do
   sleep 0.3
 done
 
-TOK=$(cat "$HOME_DIR/agy-bridge/token")
+TOK=$(cat "$HOME_DIR/state/token")
 H=$(curl -sf -m 5 "http://127.0.0.1:$PORT/health")
 echo "health: $H"
 echo "$H" | grep -q '"cdp_socket"' || { echo "FAIL: /health has no cdp_socket"; exit 1; }
