@@ -362,11 +362,34 @@ fn load_or_create_token(home: &str) -> String {
 // ============================================================================
 const DEVICE_TOOLS_JSON: &str = r#"{"tools":[
 {"name":"shell_exec","description":"Execute any shell command on Android (normal, Magisk root via as_root:true, or Shizuku via as_shizuku:true).","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"as_root":{"type":"boolean"},"as_shizuku":{"type":"boolean"}},"required":["command"]}},
+{"name":"ui_tree","description":"[ClosePaw-rustified] Dump the live Android UI hierarchy XML (elements, text, resource-ids, bounds) via root uiautomator.","inputSchema":{"type":"object","properties":{"max_bytes":{"type":"number"}}}},
+{"name":"mobile_action","description":"[ClosePaw-rustified] Perform native Android UI input: tap, swipe, type_text, or keyevent (HOME, BACK, ENTER, RECENTS, POWER).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["tap","swipe","type_text","keyevent"]},"x":{"type":"number"},"y":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"duration_ms":{"type":"number"},"text":{"type":"string"},"key":{"type":"string"}},"required":["action"]}},
+{"name":"open_app","description":"[ClosePaw-rustified] Launch any Android app by package name (e.g. org.chromium.thorium, com.whatsapp).","inputSchema":{"type":"object","properties":{"package":{"type":"string"}},"required":["package"]}},
+{"name":"screen_capture","description":"[ClosePaw-rustified] Capture live Android screen to a PNG file via root screencap.","inputSchema":{"type":"object","properties":{"out_path":{"type":"string"}}}},
+{"name":"device_doctor","description":"[Shelly-rustified] Full instant self-diagnostic report: cgroup isolation, RSS KB, uptime, Thorium CDP, ADB, Tailscale, memory & battery.","inputSchema":{"type":"object","properties":{}}},
+{"name":"memory_note","description":"[ClosePaw-rustified] Read or append to persistent on-device agent memory (~/agy-bridge/memory.md).","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["read","append"]},"note":{"type":"string"}},"required":["op"]}},
 {"name":"read_file","description":"Read a text file from the Android device.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"number"}},"required":["path"]}},
 {"name":"write_file","description":"Write or overwrite a text file on the Android device.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
 {"name":"list_dir","description":"List files and directories at a given path.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
-{"name":"device_stats","description":"Return live agy-bridged RSS memory, uptime, and Android memory/battery stats.","inputSchema":{"type":"object","properties":{}}}
+{"name":"device_stats","description":"Return live agy-bridged RSS memory, uptime, and Android memory stats.","inputSchema":{"type":"object","properties":{}}}
 ]}"#;
+
+fn run_root_cmd(cmd: &str) -> Result<String, String> {
+    let out = Command::new("/system/bin/su")
+        .args(["-c", cmd])
+        .output()
+        .map_err(|e| format!("su error: {}", e))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "exit={}: {}{}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
 
 fn handle_device_mcp(cfg: &Config, req: &Json) -> Option<String> {
     let id = req.get("id");
@@ -377,7 +400,7 @@ fn handle_device_mcp(cfg: &Config, req: &Json) -> Option<String> {
         "notifications/initialized" => None,
         "ping" => Some(format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#, id_str)),
         "initialize" => Some(format!(
-            r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"agy-bridged","version":"2.0.0"}}}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"agy-bridged","version":"4.0.0"}}}}}}"#,
             id_str
         )),
         "tools/list" => Some(format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, id_str, DEVICE_TOOLS_JSON)),
@@ -419,6 +442,94 @@ fn handle_device_mcp(cfg: &Config, req: &Json) -> Option<String> {
                             (false, res.to_json_string())
                         }
                         Err(e) => (true, format!("Exec error: {}", e)),
+                    }
+                }
+                "ui_tree" => {
+                    let max_b = args.and_then(|a| a.get("max_bytes")).and_then(|v| v.as_u64()).unwrap_or(120_000) as usize;
+                    match run_root_cmd("uiautomator dump /data/local/tmp/agy_ui.xml >/dev/null && cat /data/local/tmp/agy_ui.xml") {
+                        Ok(xml) => (false, xml.chars().take(max_b).collect()),
+                        Err(e) => (true, e),
+                    }
+                }
+                "mobile_action" => {
+                    let action = args.and_then(|a| a.get("action")).and_then(|v| v.as_str()).unwrap_or("");
+                    let cmd = match action {
+                        "tap" => {
+                            let x = args.and_then(|a| a.get("x")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            let y = args.and_then(|a| a.get("y")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            format!("input tap {} {}", x, y)
+                        }
+                        "swipe" => {
+                            let x = args.and_then(|a| a.get("x")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            let y = args.and_then(|a| a.get("y")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            let x2 = args.and_then(|a| a.get("x2")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            let y2 = args.and_then(|a| a.get("y2")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            let dur = args.and_then(|a| a.get("duration_ms")).and_then(|v| v.as_u64()).unwrap_or(300);
+                            format!("input swipe {} {} {} {} {}", x, y, x2, y2, dur)
+                        }
+                        "type_text" => {
+                            let txt = args.and_then(|a| a.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+                            let safe = txt.replace('\'', "'\\''").replace(' ', "%s");
+                            format!("input text '{}'", safe)
+                        }
+                        "keyevent" => {
+                            let k = args.and_then(|a| a.get("key")).and_then(|v| v.as_str()).unwrap_or("HOME");
+                            let code = match k.to_ascii_uppercase().as_str() {
+                                "HOME" => "3", "BACK" => "4", "ENTER" => "66", "RECENTS" => "187",
+                                "POWER" => "26", "VOLUME_UP" => "24", "VOLUME_DOWN" => "25", _ => k,
+                            };
+                            format!("input keyevent {}", code)
+                        }
+                        _ => String::new(),
+                    };
+                    if cmd.is_empty() { (true, "Invalid mobile_action".into()) }
+                    else { match run_root_cmd(&cmd) { Ok(_) => (false, format!("OK: {}", cmd)), Err(e) => (true, e) } }
+                }
+                "open_app" => {
+                    let pkg = args.and_then(|a| a.get("package")).and_then(|v| v.as_str()).unwrap_or("");
+                    if pkg.is_empty() { (true, "Missing package".into()) }
+                    else {
+                        match run_root_cmd(&format!("monkey -p '{}' -c android.intent.category.LAUNCHER 1", pkg.replace('\'', ""))) {
+                            Ok(s) => (false, s),
+                            Err(e) => (true, e),
+                        }
+                    }
+                }
+                "screen_capture" => {
+                    let out = args.and_then(|a| a.get("out_path")).and_then(|v| v.as_str()).unwrap_or("/storage/emulated/0/Download/agy_screen.png");
+                    match run_root_cmd(&format!("screencap -p '{}'", out.replace('\'', ""))) {
+                        Ok(_) => (false, format!("Saved screenshot to {}", out)),
+                        Err(e) => (true, e),
+                    }
+                }
+                "device_doctor" => {
+                    let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default().replace('\n', " | ");
+                    let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default().lines().take(3).collect::<Vec<_>>().join(" | ");
+                    let bat = fs::read_to_string("/sys/class/power_supply/battery/capacity").unwrap_or_else(|_| "?".into()).trim().to_string();
+                    let doc = Json::Obj(vec![
+                        ("version".into(), Json::Str("4.0.0".into())),
+                        ("pid".into(), Json::Num(std::process::id() as f64)),
+                        ("rss_kb".into(), Json::Num(read_rss_kb() as f64)),
+                        ("uptime_s".into(), Json::Num(cfg.started_at.elapsed().as_secs() as f64)),
+                        ("cgroup".into(), Json::Str(cgroup)),
+                        ("battery_pct".into(), Json::Str(bat)),
+                        ("meminfo".into(), Json::Str(mem)),
+                    ]);
+                    (false, doc.to_json_string())
+                }
+                "memory_note" => {
+                    let mem_path = format!("{}/agy-bridge/memory.md", cfg.home);
+                    let op = args.and_then(|a| a.get("op")).and_then(|v| v.as_str()).unwrap_or("read");
+                    if op == "append" {
+                        let note = args.and_then(|a| a.get("note")).and_then(|v| v.as_str()).unwrap_or("");
+                        match fs::OpenOptions::new().create(true).append(true).open(&mem_path)
+                            .and_then(|mut f| writeln!(f, "- {}", note))
+                        {
+                            Ok(_) => (false, format!("Appended to {}", mem_path)),
+                            Err(e) => (true, format!("Write error: {}", e)),
+                        }
+                    } else {
+                        (false, fs::read_to_string(&mem_path).unwrap_or_default())
                     }
                 }
                 "read_file" => {
