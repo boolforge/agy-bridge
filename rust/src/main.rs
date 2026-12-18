@@ -720,14 +720,29 @@ fn check_auth(headers: &HashMap<String, String>, query: &str, token: &str) -> bo
     false
 }
 
+fn thorium_socket_present() -> bool {
+    fs::read_to_string("/proc/net/unix")
+        .map(|s| s.contains("chrome_devtools_remote"))
+        .unwrap_or(false)
+}
+
+fn heal_thorium_cdp(cfg: &Config) -> bool {
+    let status = Command::new("/system/bin/sh")
+        .args(["-c", &format!("LD_LIBRARY_PATH={}/lib {}/bin/thorium-cdp-ctl heal", cfg.prefix, cfg.prefix)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    matches!(status, Ok(s) if s.success())
+}
+
 fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &str, headers: &HashMap<String, String>, body: &[u8]) {
     let addr = format!("127.0.0.1:{}", cfg.cdp_port);
+    if !thorium_socket_present() {
+        let _ = heal_thorium_cdp(cfg);
+    }
     let upstream = TcpStream::connect(&addr).or_else(|_| {
-        // Auto-heal Thorium CDP once if unreachable
-        let _ = Command::new("/system/bin/su")
-            .args(["-c", &format!("LD_LIBRARY_PATH={}/lib {}/bin/thorium-cdp-ctl start", cfg.prefix, cfg.prefix)])
-            .stdout(Stdio::null()).stderr(Stdio::null()).status();
-        thread::sleep(Duration::from_millis(500));
+        let _ = heal_thorium_cdp(cfg);
+        thread::sleep(Duration::from_millis(400));
         TcpStream::connect(&addr)
     });
     let mut up = match upstream {
