@@ -41,3 +41,7 @@
   - 40× `RST` (`SO_LINGER=0`) + `SHUT_WR` + random binary sockets → **0 crashes**.
   - 2.5 MB body bomb + 100,000-level JSON bomb → **0 crashes**.
   - 32-thread thundering herd (800 ops in `2.20s`, 4× concurrency cap, mixing Magisk root `shell_exec`, `exit 42`, `/health`) → **297 OK, 503 cleanly backpressure-dropped, 0 deadlocks, same PID before & after**.
+
+6. **Android 11+ MediaStore / FUSE Cache Desync**:
+   - *Finding*: On Android 11+ (FUSE `/storage/emulated/0`), CLI/root file updates are invisible or stale in "Downloads" / "My Files" because `MEDIA_SCANNER_SCAN_FILE` is deprecated and ignored by `MediaProvider`.
+   - *Fix*: `export_prompt()` now invokes `MediaProvider`'s native Binder RPC: `content call --uri content://media --method scan_file --arg /storage/emulated/0/Download/00_MBCONNPROMPT.md` via root, forcing an immediate, authoritative MediaStore re-index.

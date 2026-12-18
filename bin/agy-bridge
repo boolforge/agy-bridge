@@ -398,6 +398,8 @@ export_prompt() {
     cp "$tmp_file" "$out_file" 2>/dev/null || true
     chmod 644 "$out_file" 2>/dev/null || true
     rm -f "/storage/emulated/0/Download/AGY_AGENT_PROMPT.md" "/storage/emulated/0/Download/MBCONNPROMPT.md" 2>/dev/null || true
+    /system/bin/su -c "content call --uri content://media --method scan_file --arg '$out_file'" >/dev/null 2>&1 || \
+      am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$out_file" >/dev/null 2>&1 || true
   fi
   rm -f "$tmp_file"
 }
