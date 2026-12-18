@@ -215,8 +215,6 @@ pub fn run(args: &[String]) -> i32 {
     let mut branch = DEFAULT_BRANCH.to_string();
     let mut repo = DEFAULT_REPO.to_string();
     let mut src = DEFAULT_SRC.to_string();
-    let mut no_build = false;
-    let mut eager = false;
     let mut binary: Option<String> = None;
     let mut connector: Option<String> = None;
     let mut sshd: Option<String> = None;
@@ -235,8 +233,6 @@ pub fn run(args: &[String]) -> i32 {
                 i += 1;
                 src = args.get(i).cloned().unwrap_or(src);
             }
-            "--no-build" => no_build = true,
-            "--eager" => eager = true,
             "--binary" => {
                 i += 1;
                 binary = args.get(i).cloned();

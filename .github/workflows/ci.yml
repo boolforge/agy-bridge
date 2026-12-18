@@ -59,8 +59,12 @@ jobs:
             exit 1
           fi
           echo "the NDK is $NDK"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android-clang" >> "$GITHUB_ENV"
-          echo "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          # the linker and the PATH have to be in THIS step: the GITHUB_ENV
+          # writes only reach the NEXT one, and without them cargo links with
+          # the linker of the host ("file in wrong format").
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android-clang
+          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          which aarch64-linux-android-clang
           rustup target add aarch64-linux-android
           cargo build --release --target aarch64-linux-android --manifest-path rust/Cargo.toml
           mkdir -p dist
