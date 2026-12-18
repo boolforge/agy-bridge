@@ -62,9 +62,23 @@ jobs:
           # the linker and the PATH have to be in THIS step: the GITHUB_ENV
           # writes only reach the NEXT one, and without them cargo links with
           # the linker of the host ("file in wrong format").
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android-clang
-          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
-          which aarch64-linux-android-clang
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          WRAPPER=$(ls "$BIN"/aarch64-linux-android*clang 2>/dev/null | head -1 || true)
+          if [ -n "$WRAPPER" ]; then
+            LINKER="$WRAPPER"
+          else
+            # the NDK 30 does not ship the plain wrapper: the unified clang
+            # with the target is used through a script of ours.
+            LINKER="$RUNNER_TEMP/aarch64-linker"
+            cat > "$LINKER" <<EOL
+#!/bin/sh
+exec "$BIN/clang" --target=aarch64-linux-android21 "\$@"
+EOL
+            chmod +x "$LINKER"
+          fi
+          echo "the linker is $LINKER"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
+          export PATH="$BIN:$PATH"
           rustup target add aarch64-linux-android
           cargo build --release --target aarch64-linux-android --manifest-path rust/Cargo.toml
           mkdir -p dist
