@@ -6,3 +6,8 @@ beacon.json
 tunnel_url
 beacon_gist_id
 rust/target/
+
+# python bytecode of the syntax checks
+__pycache__/
+*.pyc
+rust/Cargo.lock

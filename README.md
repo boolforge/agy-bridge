@@ -24,6 +24,30 @@ Designed to survive Android's `libprocessgroup`, App Freezer, Phantom Process Ki
   2. **Cloudflare Quick Tunnel (`cloudflared`)** running in root cgroup `0::/`.
   3. **DuckDNS + Private GitHub Gist Beacon** + auto-generated `/storage/emulated/0/Download/00_MBCONNPROMPT.md` + Magisk `/data/adb/service.d/99-agy-bridge.sh` boot hook.
 
+## The CDP has NO connector of its own
+
+The DevTools interface of Thorium is the abstract socket `@chrome_devtools_remote`,
+owned by the browser process, published by the proxy (`thorium/thorium-cdp-bridge`)
+on `127.0.0.1:9222` and served to the outside **through the bridge**
+(`127.0.0.1:8787`), which rewrites the `Host` to `127.0.0.1:9222`:
+
+```
+agent -> cloudflared -> 127.0.0.1:8787 (agy-bridged) -> 127.0.0.1:9222 (proxy) -> @chrome_devtools_remote
+```
+
+**There must be exactly ONE connector on the device and it must point at the
+bridge (8787).**  A second connector pointed at the proxy (9222) shares the
+hostname with it, the edge load-balances between the two and half of the
+answers are Chromium's `Host header is specified and is not an IP address or
+localhost.`  `agy-bridge start` kills every connector that is not its own
+(`kill_foreign_connectors`).
+
+**Never point a bookmark, a page or a script at the DevTools port of the
+browser**: Thorium opens one per instance (it changes with every restart, e.g.
+`37363`), so it is stale by definition.  The stable front doors are the
+**proxy's port** (`http://127.0.0.1:9222/json/version` on the phone) and the
+**tunnel's `/cdp` route** (`$URL/cdp/json/version`).
+
 ## Documentation
 - See [`EVOLUTION_AND_FORENSICS.md`](EVOLUTION_AND_FORENSICS.md) for the full version-by-version evolution, root-cause forensics, fixed bugs, and chaos/fuzz benchmark results.
 

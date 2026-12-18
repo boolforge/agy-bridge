@@ -47,7 +47,18 @@ PID_FILE = os.environ.get("THORIUM_CDP_PID_FILE", "/data/local/tmp/thorium-cdp-b
 LOG_FILE = os.environ.get("THORIUM_CDP_LOG_FILE", "/data/local/tmp/thorium-cdp-bridge.log")
 # The flag is a no-op on Thorium 158 (measured) but is what upstream Chromium
 # uses to gate the DevTools socket, so it is passed for other builds.
-BROWSER_ARGS = os.environ.get("THORIUM_BROWSER_ARGS", "--remote-debugging-port=" + str(PORT))
+# The flag is a no-op on Thorium 158 (measured: the "args" intent extra is
+# ignored by that build), but it is what upstream Chromium uses to gate the
+# DevTools socket, so it is passed for other builds.  Its port must NOT be the
+# port of the proxy: on a build that honours the switch the browser would fight
+# the proxy for it.  (And never use the DevTools port of the browser: it is
+# dynamic, it changes with every restart of Thorium.)
+BROWSER_ARGS = os.environ.get("THORIUM_BROWSER_ARGS", "--remote-debugging-port=9333")
+# The bridge holds this lock while it installs itself: the controller must not
+# restart the browser during a deploy of the owner, or it would undo it.
+HOME_DIR = os.environ.get("HOME", "/data/user/0/com.agy/files")
+DEPLOY_LOCK = os.environ.get("AGY_BRIDGE_DEPLOY_LOCK", os.path.join(HOME_DIR, "agy-bridge", "deploy.lock"))
+DEPLOY_GRACE = int(os.environ.get("AGY_BRIDGE_DEPLOY_GRACE", "900"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE_BIN = os.environ.get("THORIUM_CDP_BRIDGE", os.path.join(HERE, "thorium-cdp-bridge"))
 AM = "/system/bin/am"
@@ -256,8 +267,20 @@ def cmd_status():
     return 0 if healthy else 1
 
 
+def deploy_in_flight():
+    """True while `agy-bridge start` is installing itself (the owner's deploy)."""
+    try:
+        age = time.time() - os.path.getmtime(DEPLOY_LOCK)
+    except OSError:
+        return False
+    return age < DEPLOY_GRACE
+
+
 def cmd_start():
     """Make the CDP healthy: proxy first, then the browser (it owns the socket)."""
+    if deploy_in_flight():
+        log("a deploy of the bridge is in flight: the browser is left alone")
+        return 1
     start_proxy()
     start_browser()
     ok, detail = wait_cdp(timeout=15)

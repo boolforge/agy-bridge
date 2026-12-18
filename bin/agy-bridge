@@ -46,7 +46,60 @@ get_lan_ip() {
 }
 
 get_tunnel_url() {
-  [ -f "$TUNNEL_URL_FILE" ] && cat "$TUNNEL_URL_FILE" || true
+  if [ -s "$TUNNEL_URL_FILE" ]; then
+    cat "$TUNNEL_URL_FILE"
+    return 0
+  fi
+  # The URL file is not ready yet (the connector is still starting): take the URL
+  # from the log of the connector, so the beacon never carries an empty URL.
+  grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n 1 || true
+}
+
+# The tunnel URL that is PUBLISHED right now (the local copy first, then the
+# gist): it is the only way into the device and it must never be lost.
+published_tunnel_url() {
+  local url=""
+  if [ -f "$BRIDGE_DIR/beacon.json" ]; then
+    url=$(sed -n 's/.*"tunnel_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$BRIDGE_DIR/beacon.json" | head -n 1)
+  fi
+  if [ -z "$url" ] && command -v gh >/dev/null 2>&1 && [ -s "$BEACON_GIST_FILE" ]; then
+    url=$(gh gist view "$(cat "$BEACON_GIST_FILE")" beacon.json --jq '.tunnel_url' 2>/dev/null || true)
+  fi
+  printf '%s' "$url"
+}
+
+# The CDP MUST NOT HAVE A CONNECTOR OF ITS OWN.  A connector pointed at the
+# proxy (9222) shares the hostname with ours, the edge then load-balances
+# between the two and half of the answers are Chromium's "Host header is
+# specified and is not an IP address or localhost.".  The CDP is served THROUGH
+# the bridge (8787), which rewrites the Host to 127.0.0.1:9222.
+kill_foreign_connectors() {
+  local mine pids p
+  mine=""
+  [ -s "$TUNNEL_PID_FILE" ] && mine=$(tr ' ' '\n' <"$TUNNEL_PID_FILE" | head -n 1)
+  pids=$(pgrep -f 'cloudflared tunnel' 2>/dev/null || true)
+  [ -z "$pids" ] && return 0
+  for p in $pids; do
+    if [ "$p" != "$mine" ]; then
+      kill "$p" 2>/dev/null || true
+      echo "[ok] killed a foreign connector (pid $p): only the bridge may have one"
+    fi
+  done
+}
+
+# The lock of a deploy in flight.  While it is held the CDP supervisor does not
+# touch the browser: a heal in the middle of the deploy of the owner would undo
+# it.  The grace period keeps a deploy that died from blocking the CDP.
+DEPLOY_LOCK="$BRIDGE_DIR/deploy.lock"
+DEPLOY_GRACE="${AGY_BRIDGE_DEPLOY_GRACE:-900}"
+
+deploy_lock_acquire() {
+  mkdir -p "$BRIDGE_DIR" 2>/dev/null || true
+  : >"$DEPLOY_LOCK" 2>/dev/null || true
+}
+
+deploy_lock_release() {
+  rm -f "$DEPLOY_LOCK" 2>/dev/null || true
 }
 
 get_token() {
@@ -83,6 +136,10 @@ install_thorium_cdp() {
   for f in thorium-cdp-ctl thorium-cdp-bridge thorium-cdp-watchdog; do
     src="$src_dir/$f"
     dst="$PREFIX_DIR/bin/$f"
+    # In a checkout the scripts live in thorium/ next to bin/.
+    if [ ! -f "$src" ] && [ -f "$src_dir/../thorium/$f" ]; then
+      src="$src_dir/../thorium/$f"
+    fi
     [ -f "$src" ] || continue
     # The installer usually lives in $PREFIX_DIR/bin itself: never copy a file
     # onto itself (cp would fail and abort the whole start).
@@ -220,6 +277,8 @@ start_gateway() {
 }
 
 start_tunnel() {
+  # Only the bridge may have a connector (see kill_foreign_connectors).
+  kill_foreign_connectors
   if ! [ -x "$PREFIX_DIR/bin/cloudflared" ]; then
     echo "[warn] cloudflared not installed"
     return 0
@@ -260,6 +319,17 @@ sync_beacon() {
   ts_ip=$(get_tailscale_ip)
   lan_ip=$(get_lan_ip)
   tunnel_url=$(get_tunnel_url)
+  # NEVER publish an empty tunnel URL: `gh gist edit` overwrites the WHOLE file, so
+  # an empty URL destroys the last good way into the device (measured at
+  # 03:07:56Z).  Keep the published one instead.
+  if [ -z "$tunnel_url" ]; then
+    tunnel_url=$(published_tunnel_url)
+    if [ -z "$tunnel_url" ]; then
+      echo "[warn] no tunnel URL yet (and none published): the beacon is NOT updated"
+      return 0
+    fi
+    echo "[warn] no new tunnel URL: the published one is kept ($tunnel_url)"
+  fi
   tmp_json="$BRIDGE_DIR/beacon.json"
   cat >"$tmp_json" <<EOF
 {
@@ -406,8 +476,10 @@ export_prompt() {
 
 case "${1:-status}" in
   start|ensure)
+    deploy_lock_acquire
     install_thorium_cdp
     start_gateway
+    deploy_lock_release
     start_tunnel
     start_ssh
     start_adb_tcp
@@ -426,8 +498,10 @@ case "${1:-status}" in
   restart)
     stop_all
     sleep 0.3
+    deploy_lock_acquire
     install_thorium_cdp
     start_gateway
+    deploy_lock_release
     start_tunnel
     start_ssh
     start_adb_tcp

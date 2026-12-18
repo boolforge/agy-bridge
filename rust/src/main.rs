@@ -726,6 +726,60 @@ fn thorium_socket_present() -> bool {
         .unwrap_or(false)
 }
 
+/// True when a deploy of the bridge is in flight.
+///
+/// `agy-bridge start` holds the lock while it installs the scripts and restarts
+/// the gateway: the supervisor must not touch the browser during that window, or
+/// it would undo the deploy of the owner.  A deploy that died does not block the
+/// CDP for ever: the lock is ignored after the grace period.
+fn deploy_in_flight(home: &str) -> bool {
+    let path = format!("{}/agy-bridge/deploy.lock", home);
+    match fs::metadata(&path) {
+        Ok(meta) => match meta.modified().ok().and_then(|t| t.elapsed().ok()) {
+            Some(age) => age.as_secs() < 900,
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Ask the CDP (through the proxy, i.e. through the DevTools socket) for the
+/// version of the browser.  `None` means the CDP is down.
+///
+/// This is the health of the CDP: the proxy forwards to the abstract socket, so
+/// an answer here proves that the socket is there AND that the browser is
+/// serving it.  The TCP port of the proxy alone proves nothing (the proxy
+/// outlives the browser and answers HTTP 503 forever).
+fn cdp_version(cfg: &Config) -> Option<String> {
+    let addr = format!("127.0.0.1:{}", cfg.cdp_port);
+    let mut sock = TcpStream::connect(&addr).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: {}\r\nUser-Agent: agy-bridged\r\nConnection: close\r\n\r\n",
+        addr
+    );
+    if sock.write_all(req.as_bytes()).is_err() {
+        return None;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = sock.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 64 * 1024 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    if text.contains(" 200 ") && text.contains("\"Browser\"") {
+        Some(text)
+    } else {
+        None
+    }
+}
+
 fn heal_thorium_cdp(cfg: &Config) -> bool {
     let status = Command::new("/system/bin/sh")
         .args(["-c", &format!("LD_LIBRARY_PATH={}/lib {}/bin/thorium-cdp-ctl heal", cfg.prefix, cfg.prefix)])
@@ -737,18 +791,32 @@ fn heal_thorium_cdp(cfg: &Config) -> bool {
 
 fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &str, headers: &HashMap<String, String>, body: &[u8]) {
     let addr = format!("127.0.0.1:{}", cfg.cdp_port);
-    if !thorium_socket_present() {
-        let _ = heal_thorium_cdp(cfg);
+    let mut last_err = "connection refused".to_string();
+    let mut upstream = match TcpStream::connect(&addr) {
+        Ok(s) => Some(s),
+        Err(e) => { last_err = e.to_string(); None }
+    };
+    if upstream.is_none() {
+        // The proxy is down, or it is up but the browser behind it is dead (the
+        // phone freezes the cached apps and the browser is not OOM-protected):
+        // heal both and wait for the socket to be back.
+        if !deploy_in_flight(&cfg.home) {
+            let _ = heal_thorium_cdp(cfg);
+        }
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(500));
+            match TcpStream::connect(&addr) {
+                Ok(s) => { upstream = Some(s); break; }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
     }
-    let upstream = TcpStream::connect(&addr).or_else(|_| {
-        let _ = heal_thorium_cdp(cfg);
-        thread::sleep(Duration::from_millis(400));
-        TcpStream::connect(&addr)
-    });
     let mut up = match upstream {
-        Ok(s) => s,
-        Err(e) => {
-            write_http(&mut client, "502 Bad Gateway", "application/json", &format!(r#"{{"error":"CDP unreachable: {}"}}"#, e));
+        Some(s) => s,
+        None => {
+            write_http(&mut client, "503 Service Unavailable", "application/json", &format!(
+                r#"{{"error":"Thorium CDP unavailable: {}","socket":{},"hint":"thorium-cdp-ctl heal"}}"#,
+                last_err, thorium_socket_present()));
             return;
         }
     };
@@ -771,9 +839,11 @@ fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &st
     }
 }
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static REQ_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Last known state of the Thorium CDP (the DevTools socket answering).
+static CDP_OK: AtomicBool = AtomicBool::new(false);
 static REQ_ERR: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CONNS: AtomicU64 = AtomicU64::new(0);
 
@@ -835,13 +905,15 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     if path == "/health" {
         let body = format!(
-            r#"{{"ok":true,"service":"agy-bridged","version":"5.4.0","pid":{},"rss_kb":{},"uptime_s":{},"req_total":{},"req_err":{},"active_conns":{}}}"#,
+            r#"{{"ok":true,"service":"agy-bridged","version":"5.4.0","pid":{},"rss_kb":{},"uptime_s":{},"req_total":{},"req_err":{},"active_conns":{},"cdp_socket":{},"cdp_ok":{}}}"#,
             std::process::id(),
             read_rss_kb(),
             cfg.started_at.elapsed().as_secs(),
             REQ_TOTAL.load(Ordering::Relaxed),
             REQ_ERR.load(Ordering::Relaxed),
-            ACTIVE_CONNS.load(Ordering::Relaxed)
+            ACTIVE_CONNS.load(Ordering::Relaxed),
+            thorium_socket_present(),
+            CDP_OK.load(Ordering::Relaxed)
         );
         write_http(&mut stream, "200 OK", "application/json", &body);
         ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
@@ -872,8 +944,9 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     if path == "/info" {
         let info = format!(
-            r#"{{"ok":true,"service":"agy-bridged","version":"5.3.0","rss_kb":{},"uptime_s":{},"max_concurrent":{},"servers":["device","thorium-devtools","thorium-superpowers"],"endpoints":{{"streamableHttp":"/mcp/<server>","cdp":"/cdp/json/version"}},"sshPort":8022,"adbPort":5555}}"#,
-            read_rss_kb(), cfg.started_at.elapsed().as_secs(), MAX_CONCURRENT
+            r#"{{"ok":true,"service":"agy-bridged","version":"5.3.0","rss_kb":{},"uptime_s":{},"max_concurrent":{},"servers":["device","thorium-devtools","thorium-superpowers"],"endpoints":{{"streamableHttp":"/mcp/<server>","cdp":"/cdp/json/version"}},"cdp":{{"socket":{},"ok":{},"port":{}}},"sshPort":8022,"adbPort":5555}}"#,
+            read_rss_kb(), cfg.started_at.elapsed().as_secs(), MAX_CONCURRENT,
+            thorium_socket_present(), CDP_OK.load(Ordering::Relaxed), cfg.cdp_port
         );
         write_http(&mut stream, "200 OK", "application/json", &info);
         ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
@@ -952,6 +1025,41 @@ fn main() {
         home, prefix, port, cdp_port, token,
         started_at: Instant::now(),
         bridges,
+    });
+
+    // Supervisor of the Thorium CDP (64KB stack, wakes once per 30s).
+    //
+    // The phone freezes the cached apps under memory pressure and the browser is
+    // NOT OOM-protected (the bridge is): the browser dies or stops answering,
+    // the DevTools socket stops working and every /cdp route answers 503.  This
+    // thread watches the CDP (the socket answering, end to end) and heals it.
+    let cfg_sup = Arc::clone(&cfg);
+    let _ = thread::Builder::new().name("cdp-sup".into()).stack_size(64 * 1024).spawn(move || {
+        let mut fails: u32 = 0;
+        loop {
+            match cdp_version(&cfg_sup) {
+                Some(_) => {
+                    CDP_OK.store(true, Ordering::Relaxed);
+                    fails = 0;
+                }
+                None => {
+                    fails += 1;
+                    // One miss can be a busy moment: heal only when it repeats.
+                    if fails < 2 {
+                        thread::sleep(Duration::from_secs(30));
+                        continue;
+                    }
+                    CDP_OK.store(false, Ordering::Relaxed);
+                    // A deploy of the owner is in flight: do not touch the browser,
+                    // or the supervisor would undo the deploy.
+                    if !deploy_in_flight(&cfg_sup.home) {
+                        heal_thorium_cdp(&cfg_sup);
+                    }
+                    fails = 0;
+                }
+            }
+            thread::sleep(Duration::from_secs(30));
+        }
     });
 
     // Unkillable root-cgroup prompt refresher (runs every 180s even if agy-daemon/app dies)
