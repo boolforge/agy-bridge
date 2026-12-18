@@ -111,43 +111,6 @@ fn phone_env(root: &str, state: &str, prefix: &str) -> Vec<(String, String)> {
 }
 
 /// The first line of a file.
-fn first_line(path: &Path) -> String {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.lines().next().map(|l| l.to_string()))
-        .unwrap_or_default()
-}
-
-/// Rewrite the shebang of a script so it uses the interpreter of the phone.
-fn fix_shebang(path: &Path, interpreter: &Interpreter) {
-    let head = first_line(path);
-    if !head.starts_with("#!") {
-        return;
-    }
-    let wanted = if head.contains("python") {
-        interpreter.python.clone()
-    } else if head.contains("node") {
-        interpreter.node.clone()
-    } else {
-        return;
-    };
-    if wanted.is_empty() || head == format!("#!{}", wanted) {
-        return;
-    }
-    if let Ok(body) = fs::read_to_string(path) {
-        let rest: String = body
-            .split_once('\n')
-            .map(|(_, r)| r.to_string())
-            .unwrap_or_default();
-        let _ = fs::write(path, format!("#!{}\n{}", wanted, rest));
-    }
-}
-
-struct Interpreter {
-    python: String,
-    node: String,
-}
-
 /// A minimal HTTP GET (no TLS): the local health of the bridge.
 fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
     use std::net::TcpStream;
@@ -241,7 +204,11 @@ pub fn run(args: &[String]) -> i32 {
     let state = env::var("AGY_BRIDGE_STATE").unwrap_or_else(|_| format!("{}/state", root));
     let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", root));
     let bin = format!("{}/bin", prefix);
-    let app_runtime = env::var("AGY_APP_RUNTIME").unwrap_or_else(|_| "/data/user/0/com.agy/files/usr".to_string());
+    // The runtime of the app is NOT a dependency of the bridge: it lives in
+    // the privileged tree of the root and everything it needs is given by
+    // path.  (The runtime of the app is only an OPTIONAL source of the
+    // binaries, and the installer says so when it uses it.)
+    let app_runtime = env::var("AGY_APP_RUNTIME").unwrap_or_default();
     let _ = fs::create_dir_all(&bin);
     let _ = fs::create_dir_all(&state);
     let _ = fs::create_dir_all(format!("{}/lib", prefix));
@@ -250,6 +217,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut src = DEFAULT_SRC.to_string();
     let mut no_build = false;
     let mut eager = false;
+    let mut binary: Option<String> = None;
+    let mut connector: Option<String> = None;
+    let mut sshd: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -267,8 +237,22 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--no-build" => no_build = true,
             "--eager" => eager = true,
+            "--binary" => {
+                i += 1;
+                binary = args.get(i).cloned();
+            }
+            "--connector" => {
+                i += 1;
+                connector = args.get(i).cloned();
+            }
+            "--sshd" => {
+                i += 1;
+                sshd = args.get(i).cloned();
+            }
             "--help" | "-h" => {
-                println!("agy-bridged install [--branch <name>] [--repo <url>] [--src <dir>] [--no-build] [--eager]");
+                println!(
+                    "agy-bridged install [--binary <path>] [--connector <path>] [--sshd <path>] [--eager]"
+                );
                 return 0;
             }
             other => {
@@ -325,7 +309,17 @@ pub fn run(args: &[String]) -> i32 {
     // 2. the interpreters of the runtime of the app are LINKED first: the
     // fetch needs git (or curl and tar) and the new prefix is empty by
     // design.  The app is only READ.
-    for name in ["node", "python3", "bash", "git", "curl", "cargo", "tar"] {
+    for name in [
+        "bash",
+        "git",
+        "curl",
+        "tar",
+        "cargo",
+        "cloudflared",
+        "dropbear",
+        "dropbearkey",
+        "gh",
+    ] {
         let target = format!("{}/bin/{}", app_runtime, name);
         let link = PathBuf::from(&bin).join(name);
         if Path::new(&target).exists() && !link.exists() {
@@ -334,165 +328,51 @@ pub fn run(args: &[String]) -> i32 {
     }
     say(&format!("the interpreters are linked into {}", bin));
 
-    // 2. the sources
-    say(&format!("the sources: {} ({})", repo, branch));
-    let src_path = PathBuf::from(&src);
-    let _ = fs::remove_dir_all(&src_path);
-    if fs::create_dir_all(&src_path).is_err() {
-        warn(format!("the source dir could not be created: {}", src));
+    // 2. the daemon installs ITSELF (the binary that is running the
+    //    installer is the daemon): the phone does NOT build anything and
+    //    does NOT need the runtime of the app.
+    let me = std::env::current_exe().unwrap_or_default();
+    let source_binary = binary.unwrap_or(me.to_string_lossy().to_string());
+    if !Path::new(&source_binary).exists() {
+        warn(format!("the binary is not there: {}", source_binary));
         return 1;
     }
-    let git_candidates = [format!("{}/git", bin), format!("{}/bin/git", app_runtime)];
-    let mut cloned = false;
-    for git in git_candidates.iter() {
-        if Path::new(git).exists()
-            && run_cmd(git, &["clone", "--depth", "1", "-b", &branch, &repo, &src], None, true)
-        {
-            cloned = true;
-            break;
-        }
-    }
-    if cloned {
-        say("the sources are cloned");
+    let dest = PathBuf::from(&bin).join("agy-bridged");
+    if fs::copy(&source_binary, &dest).is_ok() {
+        set_mode(&dest, 0o755);
+        say(&format!("the daemon is installed in {}", dest.display()));
     } else {
-        // the tarball: curl | tar (both are programs of the prefix)
-        let curl_candidates = [format!("{}/curl", bin), format!("{}/bin/curl", app_runtime)];
-        let tar_candidates = [format!("{}/tar", bin), format!("{}/bin/tar", app_runtime)];
-        let curl = curl_candidates.iter().find(|c| Path::new(c).exists()).cloned();
-        let tar = tar_candidates.iter().find(|c| Path::new(c).exists()).cloned();
-        let (curl, tar) = match (curl, tar) {
-            (Some(c), Some(t)) => (c, t),
-            _ => {
-                warn("there is no git and no curl/tar in the prefix");
-                return 1;
-            }
-        };
-        let url = format!(
-            "https://codeload.github.com/boolforge/agy-bridge/tar.gz/{}",
-            branch
-        );
-        let mut child = match Command::new(&curl)
-            .args(["-fsSL", &url])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => {
-                warn("the tarball could not be fetched");
-                return 1;
-            }
-        };
-        let stdout = child.stdout.take();
-        let mut tar_child = match Command::new(&tar)
-            .args(["xz", "-C", &src, "--strip-components=1"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => {
-                warn("the tarball could not be unpacked");
-                return 1;
-            }
-        };
-        if let Some(mut pipe) = tar_child.stdin.take() {
-            if let Some(mut out) = stdout {
-                let mut buf = [0u8; 65536];
-                loop {
-                    match out.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if pipe.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let _ = tar_child.wait();
-        say("the sources are the tarball");
-    }
-    let installer = src_path.join("bin").join("agy-bridge");
-    if !installer.exists() {
-        warn("the sources do not have the installer");
-        return 1;
+        warn("the daemon could not be installed");
     }
 
-    // 3. the native daemon
-    let cargo = format!("{}/cargo", bin);
-    if !no_build && Path::new(&cargo).exists() {
-        say("the native daemon is built on the phone (cargo, zero dependencies)");
-        let mut cmd = Command::new(&cargo);
-        cmd.args(["build", "--release", "--offline"])
-            .current_dir(src_path.join("rust"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (k, v) in phone_env(&app_runtime, &app_runtime, &app_runtime) {
-            cmd.env(k, v);
-        }
-        let built = cmd.status().map(|s| s.success()).unwrap_or(false);
-        let built_binary = src_path.join("rust/target/release/agy-bridged");
-        if built && built_binary.exists() {
-            let backups = PathBuf::from(&state).join("backups");
-            let _ = fs::create_dir_all(&backups);
-            let dest = PathBuf::from(&bin).join("agy-bridged");
-            if dest.exists() {
-                let stamp = stamp();
-                let _ = fs::copy(&dest, backups.join(format!("agy-bridged.{}", stamp)));
-            }
-            if fs::copy(&built_binary, &dest).is_ok() {
+    // 3. the connector of the public door (cloudflared): it is given by
+    //    path, or taken from the runtime of the app when there is one.
+    if let Some(path) = connector.clone() {
+        if Path::new(&path).exists() {
+            let dest = PathBuf::from(&bin).join("cloudflared");
+            if fs::copy(&path, &dest).is_ok() {
                 set_mode(&dest, 0o755);
-                say("the daemon is installed");
-            } else {
-                warn("the daemon could not be installed");
+                say("the connector of the public door is installed");
             }
         } else {
-            warn("the build did not finish; the installed daemon is kept");
+            warn(format!("the connector is not there: {}", path));
         }
-    } else {
-        say("the build is skipped: the installed daemon is kept");
+    } else if !app_runtime.is_empty() {
+        let path = format!("{}/bin/cloudflared", app_runtime);
+        if Path::new(&path).exists() {
+            let dest = PathBuf::from(&bin).join("cloudflared");
+            if fs::copy(&path, &dest).is_ok() {
+                set_mode(&dest, 0o755);
+                say("the connector was taken from the runtime of the app (a copy)");
+            }
+        }
     }
 
-    // 4. the scripts of Thorium
-    let interpreter = Interpreter {
-        python: if Path::new(&format!("{}/python3", bin)).exists() {
-            format!("{}/python3", bin)
-        } else {
-            String::new()
-        },
-        node: if Path::new(&format!("{}/node", bin)).exists() {
-            format!("{}/node", bin)
-        } else {
-            String::new()
-        },
-    };
+    // 4. there are NO scripts any more: the daemon IS the gateway, the CDP
+    //    proxy, the MCP server of the browser and the installer.
+
     let backups = PathBuf::from(&state).join("backups").join(format!("autoinstall-{}", stamp()));
     let _ = fs::create_dir_all(&backups);
-    let mut installed = 0;
-    for name in THORIUM_SCRIPTS.iter() {
-        let src_file = src_path.join("thorium").join(name);
-        if !src_file.exists() {
-            continue;
-        }
-        let dest = PathBuf::from(&bin).join(name);
-        if dest.exists() {
-            let _ = fs::copy(&dest, backups.join(name));
-        }
-        if fs::copy(&src_file, &dest).is_ok() {
-            set_mode(&dest, 0o755);
-            fix_shebang(&dest, &interpreter);
-            installed += 1;
-        }
-    }
-    say(&format!(
-        "the scripts of Thorium are installed ({} of {}, the backup is in {})",
-        installed,
-        THORIUM_SCRIPTS.len(),
-        backups.display()
-    ));
 
     // 5. the boot hooks
     let service_d = PathBuf::from("/data/adb/service.d");
@@ -521,29 +401,29 @@ pub fn run(args: &[String]) -> i32 {
         warn("the boot hooks dir could not be created");
     }
 
-    // 6. the start
-    say("the bridge is started");
-    let bash = [format!("{}/bash", bin), "/system/bin/bash".to_string()]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    if let Some(bash) = bash {
-        let mut cmd = Command::new(&bash);
-        cmd.arg(&installer).arg("start");
-        if eager {
-            cmd.env("THORIUM_EAGER", "1");
+    // 6. the start: NATIVE (the daemon, the tunnel, the ssh, the adb, the
+    // card and the beacon).  There is no shell installer any more.
+    say("the stack is started");
+    crate::stack::start_daemon(&root, &state, &prefix, &app_runtime);
+    std::thread::sleep(Duration::from_secs(3));
+    let url = crate::stack::start_tunnel(&root, &state, &prefix, &app_runtime).unwrap_or_default();
+    if let Some(path) = sshd.clone() {
+        if Path::new(&path).exists() {
+            let dest = PathBuf::from(&bin).join("dropbear");
+            if fs::copy(&path, &dest).is_ok() {
+                set_mode(&dest, 0o755);
+            }
         }
-        for (k, v) in phone_env(&root, &state, &prefix) {
-            cmd.env(k, v);
-        }
-        let _ = cmd.status();
+    }
+    crate::stack::start_ssh(&root, &state, &prefix, &app_runtime);
+    crate::stack::start_adb_tcp(5555);
+    crate::stack::write_beacon(&state, &url);
+    let token = fs::read_to_string(format!("{}/token", state)).unwrap_or_default();
+    crate::stack::write_card(&root, &state, &url, token.trim(), 8022, 5555);
+    if !app_runtime.is_empty() {
+        crate::stack::publish_beacon(&state, &app_runtime);
     } else {
-        warn("there is no bash: the components are started one by one");
-        let mut cmd = Command::new(format!("{}/agy-bridge", bin));
-        cmd.arg("start");
-        for (k, v) in phone_env(&root, &state, &prefix) {
-            cmd.env(k, v);
-        }
-        let _ = cmd.status();
+        say("the beacon is written in the state: the fleet publishes it (no gh here)");
     }
 
     // 7. the verification

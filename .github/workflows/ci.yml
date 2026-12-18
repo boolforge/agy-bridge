@@ -19,18 +19,8 @@ jobs:
       - name: build the Rust daemon (zero dependencies)
         run: cargo build --release --manifest-path rust/Cargo.toml
 
-      - name: shell syntax
-        run: |
-          bash -n bin/agy-bridge
-          bash -n thorium/thorium-cdp-watchdog
-          bash -n ci/owner-proof.sh
-          sh -n ci/phone-proof.sh
-
-      - name: python syntax
-        run: python3 -m py_compile thorium/thorium-cdp-ctl thorium/thorium-cdp-bridge
-
-      - name: node syntax
-        run: node --check gateway.mjs
+      - name: the smoke test (the daemon, the native MCP, the CDP)
+        run: cargo test --release --manifest-path rust/Cargo.toml
 
       - name: no credential in the tree
         # The patterns are built so this file does not match itself: the gate
@@ -43,5 +33,37 @@ jobs:
           fi
           echo "no credential-shaped literal in the tree"
 
-      - name: smoke test of the daemon
-        run: bash ci/smoke-test.sh
+      - name: the tree is 100% Rust
+        # The bridge has no shell, no python and no node: the daemon is the
+        # gateway, the CDP proxy, the MCP server of the browser and the
+        # installer.  The gate proves it.
+        run: |
+          LEFT=$(git ls-files '*.sh' '*.py' '*.js' '*.mjs' | grep -v '^ci/' || true)
+          if [ -n "$LEFT" ]; then
+            echo "::error::the tree is not Rust: $LEFT"
+            exit 1
+          fi
+          echo "the tree is 100% Rust"
+
+      - name: the Android binary (the phone never builds anything)
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.2.12479018" >/dev/null || true
+          NDK="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          if [ ! -d "$NDK" ]; then
+            NDK=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | tail -1)
+          fi
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-linux-android
+          cargo build --release --target aarch64-linux-android --manifest-path rust/Cargo.toml
+          mkdir -p dist
+          cp rust/target/aarch64-linux-android/release/agy-bridged dist/agy-bridged-android-arm64
+          ( cd dist && sha256sum agy-bridged-android-arm64 > SHA256SUMS )
+          ls -l dist
+
+      - name: publish the Android binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-bridged-android-arm64
+          path: dist/

@@ -1,7 +1,10 @@
 //! agy-bridged v2.0 — Ultra-lightweight (<2MB RSS), zero-dependency Rust MCP Gateway,
 //! Root/Shizuku Device Controller, Thorium CDP Proxy & Self-Healing Android Supervisor.
 
+mod cdp;
 mod install;
+mod mcp;
+mod stack;
 mod profile;
 
 use std::collections::HashMap;
@@ -1187,6 +1190,17 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
             ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
             return;
         }
+        // The MCP servers of the browser are NATIVE (the daemon speaks the
+        // CDP itself): no node, no python, nothing from the directory of the
+        // app.
+        if server_name == "thorium-devtools" || server_name == "thorium-superpowers" {
+            match mcp::handle(server_name, &parsed) {
+                Some(resp) => write_http(&mut stream, "200 OK", "application/json", &resp),
+                None => write_http(&mut stream, "202 Accepted", "application/json", ""),
+            }
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
         if let Some(mtx) = cfg.bridges.get(server_name) {
             let is_notif = parsed.get("id").is_none();
             let mut bridge = mtx.lock().unwrap_or_else(|e| e.into_inner());
@@ -1233,9 +1247,9 @@ fn main() {
 
     protect_from_oom();
 
+    // The MCP servers of the browser are native: the daemon speaks the CDP
+    // itself.  The map is kept for the servers that are still external.
     let mut bridges = HashMap::new();
-    bridges.insert("thorium-devtools".into(), Mutex::new(StdioBridge::new(&format!("{}/bin/thorium-devtools-mcp", prefix))));
-    bridges.insert("thorium-superpowers".into(), Mutex::new(StdioBridge::new(&format!("{}/bin/thorium-superpowers-mcp-sh", prefix))));
 
     let cfg = Arc::new(Config {
         state,
