@@ -317,6 +317,11 @@ impl StdioBridge {
 // 3. Config & System Telemetry
 // ============================================================================
 struct Config {
+    /// The state of the bridge: the privileged, root-owned tree.  It is NOT
+    /// the private dir of the app (that dir belongs to the app: uninstall it
+    /// and the bridge dies, and a root script inside an app-owned dir is a
+    /// hole).  The runtime of the app is only READ (the interpreters).
+    state: String,
     home: String,
     prefix: String,
     port: u16,
@@ -343,11 +348,34 @@ fn protect_from_oom() {
     let _ = fs::write("/proc/self/oom_score_adj", "-1000");
 }
 
+/// The state used to live in the private dir of the app.  The token and the
+/// id of the gist MUST NOT change (the fleet authenticates with the token), so
+/// they are carried over to the privileged tree.
+fn migrate_state(state: &str) {
+    let old = "/data/user/0/com.agy/files/agy-bridge";
+    if old == state {
+        return;
+    }
+    let _ = fs::create_dir_all(state);
+    for name in ["token", "beacon_gist_id", "memory.md"] {
+        let from = format!("{}/{}", old, name);
+        let to = format!("{}/{}", state, name);
+        if fs::metadata(&to).is_err() && fs::metadata(&from).is_ok() {
+            if fs::copy(&from, &to).is_ok() {
+                let _ = fs::set_permissions(
+                    &to,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                );
+            }
+        }
+    }
+}
+
 fn load_or_create_token(home: &str) -> String {
     if let Ok(t) = env::var("AGY_BRIDGE_TOKEN") {
         if !t.is_empty() { return t; }
     }
-    let path = format!("{}/agy-bridge/token", home);
+    let path = format!("{}/token", home);
     if let Ok(s) = fs::read_to_string(&path) {
         let t = s.trim().to_string();
         if !t.is_empty() { return t; }
@@ -532,7 +560,7 @@ fn handle_device_mcp(cfg: &Config, req: &Json) -> Option<String> {
                     (false, doc.to_json_string())
                 }
                 "memory_note" => {
-                    let mem_path = format!("{}/agy-bridge/memory.md", cfg.home);
+                    let mem_path = format!("{}/memory.md", cfg.state);
                     let op = args.and_then(|a| a.get("op")).and_then(|v| v.as_str()).unwrap_or("read");
                     if op == "append" {
                         let note = args.and_then(|a| a.get("note")).and_then(|v| v.as_str()).unwrap_or("");
@@ -736,7 +764,7 @@ fn thorium_socket_present() -> bool {
 /// it would undo the deploy of the owner.  A deploy that died does not block the
 /// CDP for ever: the lock is ignored after the grace period.
 fn deploy_in_flight(home: &str) -> bool {
-    let path = format!("{}/agy-bridge/deploy.lock", home);
+    let path = format!("{}/deploy.lock", home);
     match fs::metadata(&path) {
         Ok(meta) => match meta.modified().ok().and_then(|t| t.elapsed().ok()) {
             Some(age) => age.as_secs() < 900,
@@ -1054,11 +1082,17 @@ fn main() {
     if argv.len() > 1 && argv[1] == "profile" {
         std::process::exit(profile::run(&argv[2..]));
     }
-    let home = env::var("HOME").unwrap_or_else(|_| "/data/user/0/com.agy/files".into());
-    let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", home));
     let port: u16 = env::var("AGY_BRIDGE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8787);
     let cdp_port: u16 = env::var("THORIUM_CDP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(9222);
-    let token = load_or_create_token(&home);
+    // The privileged tree of the root: the bridge lives there, NOT in the
+    // private dir of the app.
+    let root = env::var("AGY_BRIDGE_ROOT").unwrap_or_else(|_| "/data/adb/agy-bridge".into());
+    let state = env::var("AGY_BRIDGE_STATE").unwrap_or_else(|_| format!("{}/state", root));
+    let _ = fs::create_dir_all(&state);
+    migrate_state(&state);
+    let home = env::var("HOME").unwrap_or_else(|_| state.clone());
+    let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", root));
+    let token = load_or_create_token(&state);
 
     protect_from_oom();
 
@@ -1067,6 +1101,7 @@ fn main() {
     bridges.insert("thorium-superpowers".into(), Mutex::new(StdioBridge::new(&format!("{}/bin/thorium-superpowers-mcp-sh", prefix))));
 
     let cfg = Arc::new(Config {
+        state,
         home, prefix, port, cdp_port, token,
         started_at: Instant::now(),
         bridges,

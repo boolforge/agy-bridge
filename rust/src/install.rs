@@ -91,10 +91,12 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>, quiet: bool) -> boo
 }
 
 /// The environment of the phone: the prefix of the app and the paths.
-fn phone_env(prefix: &str) -> Vec<(String, String)> {
+fn phone_env(root: &str, state: &str, prefix: &str) -> Vec<(String, String)> {
     let bin = format!("{}/bin", prefix);
     vec![
-        ("HOME".to_string(), env::var("HOME").unwrap_or_default()),
+        ("AGY_BRIDGE_ROOT".to_string(), root.to_string()),
+        ("AGY_BRIDGE_STATE".to_string(), state.to_string()),
+        ("HOME".to_string(), state.to_string()),
         ("PREFIX".to_string(), prefix.to_string()),
         ("LD_LIBRARY_PATH".to_string(), format!("{}/lib", prefix)),
         (
@@ -178,7 +180,56 @@ fn write_hook(path: &Path, body: &str) -> bool {
     }
 }
 
-const HOOK_BRIDGE: &str = r#"#!/system/bin/sh
+fn hook_bridge(root: &str, state: &str, prefix: &str) -> String {
+    format!(
+        r#"#!/system/bin/sh
+# Auto-start agy-bridge on Android boot (independent of the Antigravity app).
+# It waits for the boot AND for the network: at the boot there is none, and a
+# connector that starts without it dies (measured 2026-12-18 on the SM-G998B).
+# The bridge lives in the PRIVILEGED tree of the root: {root}
+while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done
+sleep 20
+i=0
+while [ "$i" -lt 30 ]; do
+  if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; then break; fi
+  i=$((i + 1))
+  sleep 5
+done
+am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver >/dev/null 2>&1 || true
+AGY_BRIDGE_ROOT={root} AGY_BRIDGE_STATE={state} HOME={state} PREFIX={prefix} \
+LD_LIBRARY_PATH={prefix}/lib \
+PATH={prefix}/bin:/system/bin:/vendor/bin \
+  {prefix}/bin/agy-bridge start >/dev/null 2>&1 &
+"#
+    )
+}
+
+fn hook_tunnel_watch(root: &str, state: &str, prefix: &str) -> String {
+    format!(
+        r#"#!/system/bin/sh
+# The watcher of the public door: the phone has to heal its own tunnel.
+#
+# MEASURED (2026-12-18): the connector dies with the network and the phone
+# stayed unreachable until a human ran a command.  This loop is the answer:
+# every 60 s it checks that the connector lives and that the URL is there.
+URL_FILE={state}/tunnel_url
+LOG={state}/tunnel-watch.log
+while true; do
+  sleep 60
+  pid=$(pidof cloudflared 2>/dev/null | awk '{{print $1}}')
+  url=$(cat "$URL_FILE" 2>/dev/null)
+  if [ -z "$pid" ] || [ -z "$url" ]; then
+    echo "$(date -u +%FT%TZ) the connector is down: it is restarted" >>"$LOG" 2>/dev/null
+    AGY_BRIDGE_ROOT={root} AGY_BRIDGE_STATE={state} HOME={state} PREFIX={prefix} \
+    LD_LIBRARY_PATH={prefix}/lib PATH={prefix}/bin:/system/bin:/vendor/bin \
+      {prefix}/bin/agy-bridge start >/dev/null 2>&1
+  fi
+done
+"#
+    )
+}
+
+const HOOK_BRIDGE_UNUSED: &str = r#"#!/system/bin/sh
 # Auto-start agy-bridge on Android boot (independent of the Antigravity app).
 # It waits for the boot AND for the network: at the boot there is none, and a
 # connector that starts without it dies (measured 2026-12-18 on the SM-G998B).
@@ -219,9 +270,19 @@ done
 "#;
 
 pub fn run(args: &[String]) -> i32 {
-    let home = env::var("HOME").unwrap_or_else(|_| "/data/user/0/com.agy/files".to_string());
-    let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", home));
+    // The PRIVILEGED tree of the root.  The bridge does NOT live in the
+    // private dir of the app: that dir belongs to the app (uninstall it and
+    // the bridge dies, and a root script inside an app-owned dir is a hole).
+    // The runtime of the app is only READ: the interpreters and the
+    // toolchain of the build.
+    let root = env::var("AGY_BRIDGE_ROOT").unwrap_or_else(|_| "/data/adb/agy-bridge".to_string());
+    let state = env::var("AGY_BRIDGE_STATE").unwrap_or_else(|_| format!("{}/state", root));
+    let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", root));
     let bin = format!("{}/bin", prefix);
+    let app_runtime = env::var("AGY_APP_RUNTIME").unwrap_or_else(|_| "/data/user/0/com.agy/files/usr".to_string());
+    let _ = fs::create_dir_all(&bin);
+    let _ = fs::create_dir_all(&state);
+    let _ = fs::create_dir_all(format!("{}/lib", prefix));
     let mut branch = DEFAULT_BRANCH.to_string();
     let mut repo = DEFAULT_REPO.to_string();
     let mut src = DEFAULT_SRC.to_string();
@@ -261,18 +322,55 @@ pub fn run(args: &[String]) -> i32 {
         println!("    su -c '{} install'", format!("{}/agy-bridged", bin));
         return 1;
     }
-    if !Path::new(&home).is_dir() {
-        warn(format!("the private dir of the app is missing: {}", home));
+    if !Path::new(&app_runtime).is_dir() {
+        warn(format!(
+            "the runtime of the app is missing: {} (the interpreters are needed)",
+            app_runtime
+        ));
         return 1;
     }
-    if !Path::new(&bin).join("node").exists() && !Path::new(&bin).join("agy-bridged").exists() {
-        warn(format!("the prefix of the app is empty: {}", bin));
+    // The new prefix is empty BY DESIGN (this is the first install): what
+    // has to exist is the runtime of the app, which is only READ.
+    if !Path::new(&app_runtime).join("bin").is_dir() {
+        warn(format!("the runtime of the app is empty: {}", app_runtime));
         return 1;
+    }
+    // The token and the id of the gist MUST NOT change (the fleet
+    // authenticates with the token): they are carried over.
+    let old_state = env::var("AGY_OLD_STATE").unwrap_or_else(|_| "/data/user/0/com.agy/files/agy-bridge".to_string());
+    let mut carried = 0;
+    for name in ["token", "beacon_gist_id", "memory.md"] {
+        let from = format!("{}/{}", old_state, name);
+        let to = format!("{}/{}", state, name);
+        if fs::metadata(&to).is_err() && fs::metadata(&from).is_ok() {
+            if fs::copy(&from, &to).is_ok() {
+                let _ = fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+                carried += 1;
+            }
+        }
+    }
+    if carried > 0 {
+        say(&format!(
+            "{} file(s) of the old state carried over to {} (the token does not change)",
+            carried, state
+        ));
     }
     say(&format!(
-        "the environment: root, app={}, prefix={}, branch={}",
-        home, prefix, branch
+        "the environment: root, root={}, state={}, prefix={}, branch={}",
+        root, state, prefix, branch
     ));
+
+    // 2. the interpreters of the runtime of the app are LINKED first: the
+    // fetch needs git (or curl and tar) and the new prefix is empty by
+    // design.  The app is only READ.
+    for name in ["node", "python3", "bash", "git", "curl", "cargo", "tar"] {
+        let target = format!("{}/bin/{}", app_runtime, name);
+        let link = PathBuf::from(&bin).join(name);
+        if Path::new(&target).exists() && !link.exists() {
+            let _ = std::os::unix::fs::symlink(&target, &link);
+        }
+    }
+    say(&format!("the interpreters are linked into {}", bin));
 
     // 2. the sources
     say(&format!("the sources: {} ({})", repo, branch));
@@ -282,19 +380,31 @@ pub fn run(args: &[String]) -> i32 {
         warn(format!("the source dir could not be created: {}", src));
         return 1;
     }
-    let git = format!("{}/git", bin);
-    let cloned = Path::new(&git).exists()
-        && run_cmd(&git, &["clone", "--depth", "1", "-b", &branch, &repo, &src], None, true);
+    let git_candidates = [format!("{}/git", bin), format!("{}/bin/git", app_runtime)];
+    let mut cloned = false;
+    for git in git_candidates.iter() {
+        if Path::new(git).exists()
+            && run_cmd(git, &["clone", "--depth", "1", "-b", &branch, &repo, &src], None, true)
+        {
+            cloned = true;
+            break;
+        }
+    }
     if cloned {
         say("the sources are cloned");
     } else {
         // the tarball: curl | tar (both are programs of the prefix)
-        let curl = format!("{}/curl", bin);
-        let tar = format!("{}/tar", bin);
-        if !(Path::new(&curl).exists() && Path::new(&tar).exists()) {
-            warn("there is no git and no curl/tar in the prefix");
-            return 1;
-        }
+        let curl_candidates = [format!("{}/curl", bin), format!("{}/bin/curl", app_runtime)];
+        let tar_candidates = [format!("{}/tar", bin), format!("{}/bin/tar", app_runtime)];
+        let curl = curl_candidates.iter().find(|c| Path::new(c).exists()).cloned();
+        let tar = tar_candidates.iter().find(|c| Path::new(c).exists()).cloned();
+        let (curl, tar) = match (curl, tar) {
+            (Some(c), Some(t)) => (c, t),
+            _ => {
+                warn("there is no git and no curl/tar in the prefix");
+                return 1;
+            }
+        };
         let url = format!(
             "https://codeload.github.com/boolforge/agy-bridge/tar.gz/{}",
             branch
@@ -358,13 +468,13 @@ pub fn run(args: &[String]) -> i32 {
             .current_dir(src_path.join("rust"))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for (k, v) in phone_env(&prefix) {
+        for (k, v) in phone_env(&app_runtime, &app_runtime, &app_runtime) {
             cmd.env(k, v);
         }
         let built = cmd.status().map(|s| s.success()).unwrap_or(false);
         let built_binary = src_path.join("rust/target/release/agy-bridged");
         if built && built_binary.exists() {
-            let backups = PathBuf::from(&home).join("agy-bridge/backups");
+            let backups = PathBuf::from(&state).join("backups");
             let _ = fs::create_dir_all(&backups);
             let dest = PathBuf::from(&bin).join("agy-bridged");
             if dest.exists() {
@@ -397,7 +507,7 @@ pub fn run(args: &[String]) -> i32 {
             String::new()
         },
     };
-    let backups = PathBuf::from(&home).join("agy-bridge/backups").join(format!("autoinstall-{}", stamp()));
+    let backups = PathBuf::from(&state).join("backups").join(format!("autoinstall-{}", stamp()));
     let _ = fs::create_dir_all(&backups);
     let mut installed = 0;
     for name in THORIUM_SCRIPTS.iter() {
@@ -427,12 +537,12 @@ pub fn run(args: &[String]) -> i32 {
     if fs::create_dir_all(&service_d).is_ok() {
         let hook = service_d.join("99-agy-bridge.sh");
         let watch = service_d.join("98-agy-tunnel-watch.sh");
-        if write_hook(&hook, HOOK_BRIDGE) {
+        if write_hook(&hook, &hook_bridge(&root, &state, &prefix)) {
             say("the boot hook of the bridge is installed");
         } else {
             warn("the boot hook of the bridge could not be written");
         }
-        if write_hook(&watch, HOOK_TUNNEL_WATCH) {
+        if write_hook(&watch, &hook_tunnel_watch(&root, &state, &prefix)) {
             say("the watcher of the tunnel is installed: the phone heals its own door");
         } else {
             warn("the watcher of the tunnel could not be written");
@@ -460,7 +570,7 @@ pub fn run(args: &[String]) -> i32 {
         if eager {
             cmd.env("THORIUM_EAGER", "1");
         }
-        for (k, v) in phone_env(&prefix) {
+        for (k, v) in phone_env(&root, &state, &prefix) {
             cmd.env(k, v);
         }
         let _ = cmd.status();
@@ -468,7 +578,7 @@ pub fn run(args: &[String]) -> i32 {
         warn("there is no bash: the components are started one by one");
         let mut cmd = Command::new(format!("{}/agy-bridge", bin));
         cmd.arg("start");
-        for (k, v) in phone_env(&prefix) {
+        for (k, v) in phone_env(&root, &state, &prefix) {
             cmd.env(k, v);
         }
         let _ = cmd.status();
@@ -489,7 +599,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         _ => warn("  the health does not answer yet (the bridge may still be starting)"),
     }
-    let url_file = PathBuf::from(&home).join("agy-bridge/tunnel_url");
+    let url_file = PathBuf::from(&state).join("tunnel_url");
     let url = fs::read_to_string(&url_file).unwrap_or_default().trim().to_string();
     if !url.is_empty() {
         say(&format!("  the tunnel: {}", url));
@@ -509,7 +619,7 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         warn("  there is no tunnel URL yet (the bridge retries every 15 s)");
     }
-    let beacon = PathBuf::from(&home).join("agy-bridge/beacon.json");
+    let beacon = PathBuf::from(&state).join("beacon.json");
     match fs::read_to_string(&beacon) {
         Ok(text) => {
             let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -557,9 +667,11 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     // 8. the card
-    let card = PathBuf::from(&home).join("agy-bridge/00_MBCONNPROMPT.md");
+    let card = PathBuf::from(&state).join("00_MBCONNPROMPT.md");
+    let card_public = PathBuf::from("/sdcard/Download/00_MBCONNPROMPT.md");
     if card.exists() {
-        say(&format!("  the card is in {}", card.display()));
+        let _ = fs::copy(&card, &card_public);
+        say(&format!("  the card is in {} and in {}", card.display(), card_public.display()));
     } else {
         warn("  the card was not written by the bridge");
     }

@@ -1,11 +1,17 @@
 #!/data/user/0/com.agy/files/usr/bin/bash
 set -euo pipefail
 
-HOME_DIR="${HOME:-/data/user/0/com.agy/files}"
-PREFIX_DIR="${PREFIX:-$HOME_DIR/usr}"
-BRIDGE_DIR="$HOME_DIR/agy-bridge"
-DROPBEAR_DIR="$HOME_DIR/.dropbear"
-SSH_DIR="$HOME_DIR/.ssh"
+# The bridge lives in the PRIVILEGED tree of the root, NOT in the private dir
+# of the app: that dir belongs to the app (uninstall it and the bridge dies,
+# and a root script inside an app-owned dir is a hole).  The runtime of the
+# app is only READ (the interpreters and the toolchain of the build).
+BRIDGE_ROOT="${AGY_BRIDGE_ROOT:-/data/adb/agy-bridge}"
+BRIDGE_DIR="${AGY_BRIDGE_STATE:-$BRIDGE_ROOT/state}"
+PREFIX_DIR="${PREFIX:-$BRIDGE_ROOT/usr}"
+HOME_DIR="${HOME:-$BRIDGE_DIR}"
+DROPBEAR_DIR="$BRIDGE_ROOT/dropbear"
+SSH_DIR="$BRIDGE_ROOT/ssh"
+OLD_BRIDGE_DIR=/data/user/0/com.agy/files/agy-bridge
 
 GATEWAY_PID_FILE="$BRIDGE_DIR/gateway.pid"
 DROPBEAR_PID_FILE="$BRIDGE_DIR/dropbear.pid"
@@ -23,8 +29,15 @@ SSH_PORT="${AGY_SSH_PORT:-8022}"
 MCP_PORT="${AGY_BRIDGE_PORT:-8787}"
 ADB_PORT="${AGY_ADB_PORT:-5555}"
 
-mkdir -p "$BRIDGE_DIR" "$DROPBEAR_DIR" "$SSH_DIR"
+mkdir -p "$BRIDGE_DIR" "$DROPBEAR_DIR" "$SSH_DIR" "$PREFIX_DIR/bin" "$PREFIX_DIR/lib"
 chmod 700 "$SSH_DIR" "$DROPBEAR_DIR"
+# The token and the id of the gist MUST NOT change (the fleet authenticates
+# with the token): they are carried over from the old location.
+for _f in token beacon_gist_id memory.md; do
+  if [ ! -f "$BRIDGE_DIR/$_f" ] && [ -f "$OLD_BRIDGE_DIR/$_f" ]; then
+    cp -f "$OLD_BRIDGE_DIR/$_f" "$BRIDGE_DIR/$_f" 2>/dev/null || true
+  fi
+done
 
 get_tailscale_ip() {
   local ip
