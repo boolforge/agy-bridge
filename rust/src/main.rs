@@ -844,6 +844,37 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static REQ_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Last known state of the Thorium CDP (the DevTools socket answering).
 static CDP_OK: AtomicBool = AtomicBool::new(false);
+/// The moment (unix seconds) of the last client of the CDP.
+/// The browser is LAZY (it starts with a client and it stops when the last
+/// one leaves), so the watcher of the CDP heals ONLY when somebody is using
+/// it.  Without this the browser opened by itself at every boot and cost the
+/// phone ~1 GB of RSS and a quarter of its CPU (measured 2026-12-18 on the
+/// SM-G998B: 12 processes, 25.6% of the CPU).
+static CDP_CLIENT_ACT: AtomicU64 = AtomicU64::new(0);
+
+/// How long a client counts as "recent" for the watcher.
+fn cdp_client_window() -> u64 {
+    std::env::var("AGY_CDP_CLIENT_WINDOW")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(900)
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// True when a client used the CDP recently.
+fn cdp_client_recent(window_secs: u64) -> bool {
+    let last = CDP_CLIENT_ACT.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    now_unix().saturating_sub(last) <= window_secs
+}
 static REQ_ERR: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CONNS: AtomicU64 = AtomicU64::new(0);
 
@@ -954,6 +985,8 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
     }
 
     if let Some(rest) = path.strip_prefix("/cdp") {
+        // A client is using the CDP: the watcher may heal it.
+        CDP_CLIENT_ACT.store(now_unix(), Ordering::Relaxed);
         let target = if rest.is_empty() { "/".to_string() } else { rest.to_string() };
         proxy_cdp(stream, &cfg, method, &target, &headers, &body);
         ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
@@ -1050,9 +1083,14 @@ fn main() {
                         continue;
                     }
                     CDP_OK.store(false, Ordering::Relaxed);
-                    // A deploy of the owner is in flight: do not touch the browser,
-                    // or the supervisor would undo the deploy.
-                    if !deploy_in_flight(&cfg_sup.home) {
+                    // LAZY (measured 2026-12-18): the browser starts with a
+                    // client and stops when the last one leaves, so the
+                    // watcher heals ONLY when a client is using the CDP.
+                    // A deploy of the owner in flight also stops it, or the
+                    // supervisor would undo the deploy.
+                    if cdp_client_recent(cdp_client_window())
+                        && !deploy_in_flight(&cfg_sup.home)
+                    {
                         heal_thorium_cdp(&cfg_sup);
                     }
                     fails = 0;

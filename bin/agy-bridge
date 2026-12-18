@@ -133,7 +133,14 @@ install_thorium_cdp() {
   py="$PREFIX_DIR/bin/python3"
   [ -x "$py" ] || py="$(command -v python3 || true)"
   local f installed=0 src dst
-  for f in thorium-cdp-ctl thorium-cdp-bridge thorium-cdp-watchdog; do
+  # ALL the scripts of Thorium, not only the three of the CDP: the MCP servers
+  # (thorium-devtools-mcp, thorium-superpowers-mcp) live in the prefix too, and
+  # the daemon spawns them for the /mcp/thorium-* routes.  Measured 2026-12-18:
+  # only three were installed, so those two routes could not start their
+  # server.
+  for f in thorium-cdp-ctl thorium-cdp-bridge thorium-cdp-watchdog \
+           thorium-devtools-mcp thorium-superpowers-mcp thorium-superpowers-mcp-sh \
+           thorium-ext-install; do
     src="$src_dir/$f"
     dst="$PREFIX_DIR/bin/$f"
     # In a checkout the scripts live in thorium/ next to bin/.
@@ -152,12 +159,18 @@ install_thorium_cdp() {
       cp "$src" "$dst"
     fi
     chmod 755 "$dst"
-    # Android has no /usr/bin/env: point the python shebang at the local one.
-    if [ -n "$py" ] && head -1 "$PREFIX_DIR/bin/$f" | grep -q '^#!.*python'; then
+    # Android has no /usr/bin/env: point the python (and the node) shebang at
+    # the local one.
+    local shebang=""
+    head -1 "$dst" | grep -q '^#!.*python' && shebang="$py"
+    if [ -z "$shebang" ] && head -1 "$dst" | grep -q '^#!.*node'; then
+      shebang="$PREFIX_DIR/bin/node"
+    fi
+    if [ -n "$shebang" ] && [ -x "$shebang" ]; then
       tmp="$(mktemp)"
-      printf '#!%s\n' "$py" >"$tmp"
-      tail -n +2 "$PREFIX_DIR/bin/$f" >>"$tmp"
-      cat "$tmp" >"$PREFIX_DIR/bin/$f"
+      printf '#!%s\n' "$shebang" >"$tmp"
+      tail -n +2 "$dst" >>"$tmp"
+      cat "$tmp" >"$dst"
       rm -f "$tmp"
     fi
     installed=$((installed + 1))
@@ -498,7 +511,12 @@ case "${1:-status}" in
     start_ssh
     start_adb_tcp
     start_thorium_watchdog
-    heal_thorium_cdp_async
+    # The browser of Thorium is LAZY: it starts with the first client of the
+    # CDP and it stops when the last one leaves (measured 2026-12-18: it was
+    # 12 processes, ~1 GB of RSS and a quarter of the CPU, and it opened by
+    # itself at every boot).  So the start does NOT heal it; only THORIUM_EAGER
+    # asks for the old behavior.
+    [ "${THORIUM_EAGER:-0}" = "1" ] && heal_thorium_cdp_async
     [ "${1:-}" = "start" ] && sync_beacon
     export_prompt
     ;;
