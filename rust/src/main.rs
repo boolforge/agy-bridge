@@ -954,6 +954,22 @@ fn main() {
         bridges,
     });
 
+    // Unkillable root-cgroup prompt refresher (runs every 180s even if agy-daemon/app dies)
+    let home_bg = cfg.home.clone();
+    let prefix_bg = cfg.prefix.clone();
+    let _ = thread::Builder::new()
+        .name("prompt-sync".into())
+        .stack_size(64 * 1024)
+        .spawn(move || loop {
+            let _ = Command::new("/system/bin/sh")
+                .args(["-c", &format!(
+                    "HOME={} PREFIX={} LD_LIBRARY_PATH={}/lib PATH={}/bin:/system/bin {}/bin/agy-bridge export-prompt >/dev/null 2>&1",
+                    home_bg, prefix_bg, prefix_bg, prefix_bg, prefix_bg
+                )])
+                .status();
+            thread::sleep(Duration::from_secs(180));
+        });
+
     let listener = TcpListener::bind(format!("0.0.0.0:{}", cfg.port))
         .expect("Failed to bind agy-bridged port");
     let mut last_reap = Instant::now();
