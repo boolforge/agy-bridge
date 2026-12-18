@@ -820,7 +820,7 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     if path == "/health" {
         let body = format!(
-            r#"{{"ok":true,"service":"agy-bridged","version":"5.3.0","pid":{},"rss_kb":{},"uptime_s":{},"req_total":{},"req_err":{},"active_conns":{}}}"#,
+            r#"{{"ok":true,"service":"agy-bridged","version":"5.4.0","pid":{},"rss_kb":{},"uptime_s":{},"req_total":{},"req_err":{},"active_conns":{}}}"#,
             std::process::id(),
             read_rss_kb(),
             cfg.started_at.elapsed().as_secs(),
@@ -840,9 +840,15 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
         return;
     }
 
-    let content_len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0).min(MAX_BODY_BYTES);
+    let raw_cl: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if raw_cl > MAX_BODY_BYTES {
+        REQ_ERR.fetch_add(1, Ordering::Relaxed);
+        write_http(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"Payload too large"}"#);
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
     let mut body = raw[header_end..].to_vec();
-    while body.len() < content_len {
+    while body.len() < raw_cl {
         match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => body.extend_from_slice(&buf[..n]),
