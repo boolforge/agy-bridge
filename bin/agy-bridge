@@ -298,16 +298,30 @@ start_tunnel() {
     echo $! >"$TUNNEL_PID_FILE"
   fi
   local i url=""
-  for i in $(seq 1 20); do
+  # MEASURED (2026-12-18, SM-G998B): at the boot of the phone there is NO
+  # network yet, so the connector died and the phone never healed its own
+  # tunnel: the only way in was a human command.  So the connector is retried
+  # until the network is there (the phone takes its time on a cold boot).
+  local tries="${AGY_BRIDGE_TUNNEL_TRIES:-20}"
+  local gap="${AGY_BRIDGE_TUNNEL_GAP:-15}"
+  for i in $(seq 1 "$tries"); do
     url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$TUNNEL_LOG" | head -n 1 || true)
     if [ -n "$url" ]; then
       echo "$url" >"$TUNNEL_URL_FILE"
       echo "[ok] Cloudflare Tunnel live: $url [root-cgroup]"
       return 0
     fi
-    sleep 0.5
+    if [ "$i" -lt "$tries" ]; then
+      # the connector may have died with the network: kill it and try again
+      pkill -f 'cloudflared tunnel' >/dev/null 2>&1 || true
+      rm -f "$TUNNEL_URL_FILE"
+      : >"$TUNNEL_LOG"
+      echo "[warn] the tunnel is not up yet (try $i/$tries): it is retried in ${gap}s"
+      sleep "$gap"
+      /system/bin/su -c "GODEBUG=netdns=cgo LD_LIBRARY_PATH=$PREFIX_DIR/lib $PREFIX_DIR/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:$MCP_PORT </dev/null >>$TUNNEL_LOG 2>&1 &" >/dev/null 2>&1 || true
+    fi
   done
-  echo "[warn] Cloudflare Tunnel starting (URL not ready yet — check $TUNNEL_LOG)"
+  echo "[warn] Cloudflare Tunnel still not up after $tries tries (check $TUNNEL_LOG)"
 }
 
 sync_beacon() {
