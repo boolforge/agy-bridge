@@ -1,0 +1,158 @@
+#!/data/user/0/com.agy/files/usr/bin/python3
+"""
+thorium-ext-install - Install any .crx, .crx3, .zip, or .xpi directly into Thorium Android.
+Supports CRX3 (protobuf SPKI extraction), CRX2, and raw ZIP archives.
+Usage: thorium-ext-install <path/to/extension.crx|zip> [--no-restart]
+"""
+import base64, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, zipfile
+
+def read_varint(buf, pos, end):
+    val = 0; shift = 0
+    while pos < end and shift < 64:
+        b = buf[pos]; pos += 1
+        val |= (b & 0x7f) << shift
+        if not (b & 0x80): return val, pos
+        shift += 7
+    raise ValueError("Truncated varint")
+
+def extract_crx3_spki_b64(header):
+    pos, end = 0, len(header)
+    while pos < end:
+        tag, pos = read_varint(header, pos, end)
+        fn, wt = tag >> 3, tag & 7
+        if wt == 2:
+            ln, pos = read_varint(header, pos, end)
+            sub = header[pos:pos + ln]; pos += ln
+            if fn == 2:
+                sp, send = 0, len(sub)
+                while sp < send:
+                    st, sp = read_varint(sub, sp, send)
+                    sfn, swt = st >> 3, st & 7
+                    if swt == 2:
+                        kl, sp = read_varint(sub, sp, send)
+                        pk = sub[sp:sp + kl]; sp += kl
+                        if sfn == 1 and len(pk) > 32:
+                            return base64.b64encode(pk).decode("ascii")
+                    elif swt == 0:
+                        _, sp = read_varint(sub, sp, send)
+                    else:
+                        break
+        elif wt == 0:
+            _, pos = read_varint(header, pos, end)
+        elif wt == 5:
+            pos += 4
+        elif wt == 1:
+            pos += 8
+        else:
+            break
+    return None
+
+def ext_id_from_spki_or_path(spki_b64, path_str):
+    digest = hashlib.sha256(base64.b64decode(spki_b64) if spki_b64 else path_str.encode("utf-8")).digest()[:16]
+    return "".join(chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0x0f)) for b in digest)
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    no_restart = "--no-restart" in sys.argv[1:]
+    if not args:
+        print("Usage: thorium-ext-install <file.crx|file.zip> [--no-restart]", file=sys.stderr)
+        sys.exit(2)
+    src = os.path.abspath(args[0])
+    if not os.path.isfile(src):
+        print("File not found:", src, file=sys.stderr)
+        sys.exit(1)
+
+    raw = open(src, "rb").read()
+    spki_b64 = None
+    if raw[:4] == b"Cr24":
+        ver = struct.unpack_from("<I", raw, 4)[0]
+        if ver == 3:
+            hlen = struct.unpack_from("<I", raw, 8)[0]
+            spki_b64 = extract_crx3_spki_b64(raw[12:12 + hlen])
+            zip_bytes = raw[12 + hlen:]
+        elif ver == 2:
+            plen, slen = struct.unpack_from("<II", raw, 8)
+            spki_b64 = base64.b64encode(raw[16:16 + plen]).decode("ascii")
+            zip_bytes = raw[16 + plen + slen:]
+        else:
+            raise SystemExit(f"Unsupported CRX version: {ver}")
+    else:
+        idx = raw.find(b"PK\x03\x04")
+        if idx < 0:
+            raise SystemExit("Not a valid .crx or .zip archive")
+        zip_bytes = raw[idx:]
+
+    tmp = tempfile.mkdtemp(prefix="thorium_ext_")
+    try:
+        zpath = os.path.join(tmp, "ext.zip")
+        open(zpath, "wb").write(zip_bytes)
+        unpack = os.path.join(tmp, "unpacked")
+        os.makedirs(unpack)
+        with zipfile.ZipFile(zpath) as zf:
+            for member in zf.namelist():
+                if member.startswith("__MACOSX/") or ".." in member.split("/"):
+                    continue
+                zf.extract(member, unpack)
+        if not os.path.isfile(os.path.join(unpack, "manifest.json")):
+            kids = [os.path.join(unpack, x) for x in os.listdir(unpack) if os.path.isdir(os.path.join(unpack, x))]
+            if len(kids) == 1 and os.path.isfile(os.path.join(kids[0], "manifest.json")):
+                unpack = kids[0]
+        mpath = os.path.join(unpack, "manifest.json")
+        if not os.path.isfile(mpath):
+            raise SystemExit("Archive does not contain manifest.json")
+        manifest = json.load(open(mpath, encoding="utf-8-sig"))
+        if spki_b64 and "key" not in manifest:
+            manifest["key"] = spki_b64
+            open(mpath, "w", encoding="utf-8").write(json.dumps(manifest, indent=2) + "\n")
+        ext_id = ext_id_from_spki_or_path(manifest.get("key"), src)
+        version = manifest.get("version", "0.0.1")
+        name = manifest.get("name", ext_id)
+
+        # Install into Thorium via root helper
+        helper = os.path.join(tmp, "apply_root.py")
+        open(helper, "w").write(f"""
+import json, os, shutil, subprocess
+BASE = "/data/data/org.chromium.thorium/app_chrome/Default"
+PREFS = BASE + "/Preferences"
+EXT_ROOT = BASE + "/Extensions/{ext_id}"
+EXT_VER = EXT_ROOT + "/{version}_0"
+if not {no_restart}:
+    subprocess.run(["/system/bin/am", "force-stop", "org.chromium.thorium"], check=False)
+st = os.stat(PREFS)
+if os.path.exists(EXT_ROOT): shutil.rmtree(EXT_ROOT)
+shutil.copytree({unpack!r}, EXT_VER)
+for dp, _, fns in os.walk(EXT_ROOT):
+    os.chown(dp, st.st_uid, st.st_gid); os.chmod(dp, 0o755)
+    for fn in fns:
+        fp = os.path.join(dp, fn); os.chown(fp, st.st_uid, st.st_gid); os.chmod(fp, 0o644)
+subprocess.run(["restorecon", "-R", EXT_ROOT], check=False)
+manifest = json.load(open(EXT_VER + "/manifest.json", encoding="utf-8"))
+prefs = json.load(open(PREFS, encoding="utf-8"))
+all_perms = list(manifest.get("permissions", [])) + list(manifest.get("host_permissions", []))
+hosts = [p for p in all_perms if "://" in p]
+apis = [p for p in all_perms if "://" not in p]
+scripts = []
+for cs in manifest.get("content_scripts", []):
+    scripts.extend(cs.get("matches", []))
+prefs.setdefault("extensions", {{}}).setdefault("settings", {{}})[{ext_id!r}] = {{
+    "ack_external": True,
+    "active_permissions": {{"api": apis, "explicit_host": hosts, "manifest_permissions": [], "scriptable_host": scripts}},
+    "granted_permissions": {{"api": apis, "explicit_host": hosts, "manifest_permissions": [], "scriptable_host": scripts}},
+    "commands": {{}}, "creation_flags": 1, "from_webstore": False, "location": 1,
+    "manifest": manifest, "newAllowFileAccess": True, "path": "{ext_id}/{version}_0",
+    "preferences": {{}}, "regular_only_preferences": {{}},
+    "was_installed_by_default": False, "was_installed_by_oem": False, "withholding_permissions": False,
+}}
+open(PREFS, "w", encoding="utf-8").write(json.dumps(prefs, separators=(",", ":")))
+os.chown(PREFS, st.st_uid, st.st_gid); os.chmod(PREFS, st.st_mode & 0o777)
+subprocess.run(["restorecon", PREFS], check=False)
+if not {no_restart}:
+    subprocess.run(["/system/bin/am", "start", "-n", "org.chromium.thorium/com.google.android.apps.chrome.Main"], check=False)
+print("INSTALLED:", {name!r}, "v" + {version!r}, "ID=" + {ext_id!r})
+""")
+        subprocess.run(["su", "-c", f"/data/user/0/com.agy/files/usr/bin/python3 {helper}"], check=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+#!/system/bin/sh
+# Launcher for Thorium Superpowers MCP server (works even under stripped env).
+export PREFIX="/data/user/0/com.agy/files/usr"
+export HOME="/data/user/0/com.agy/files"
+export TMPDIR="/data/user/0/com.agy/cache"
+export LD_LIBRARY_PATH="$PREFIX/lib"
+export OPENSSL_CONF="$PREFIX/etc/tls/openssl.cnf"
+export SSL_CERT_FILE="$PREFIX/etc/tls/cert.pem"
+export PATH="$PREFIX/bin:/system/bin"
+
+exec "$PREFIX/bin/node" "$PREFIX/bin/thorium-superpowers-mcp" "$@"

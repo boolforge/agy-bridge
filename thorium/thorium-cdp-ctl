@@ -1,0 +1,326 @@
+#!/data/user/0/com.agy/files/usr/bin/python3
+"""Thorium CDP controller: keeps the DevTools socket of Thorium alive.
+
+THE HEALTH OF THE CDP IS THE SOCKET, NOT THE PORT
+-------------------------------------------------
+The proxy (thorium-cdp-bridge) listens on 127.0.0.1:9222 and forwards to the
+ABSTRACT socket @chrome_devtools_remote, which is owned by the Thorium browser
+process and exists ONLY while that process lives.  When the phone freezes or
+kills the browser (the browser is NOT OOM-protected, the bridge is), the socket
+disappears while the proxy stays up: the old controller answered "already
+running" and the CDP routes answered HTTP 503 forever.
+
+This controller therefore:
+  * probes the SOCKET itself (ground truth),
+  * starts Thorium when the socket is missing,
+  * starts the proxy when it is missing,
+  * blocks until the CDP really answers, and exits 0 only when it does.
+
+MEASURED on Thorium 158.0.8127.41 (Android 10, aarch64):
+  * the socket appears ~3-4 s after the browser process starts, with or
+    without any command line flag;
+  * the "args" intent extra (--es args ...) is IGNORED by this build (a
+    --user-agent probe proved the flag never reaches the browser);
+  * --remote-debugging-port does NOT open a TCP port on Android: the switch
+    is desktop-only, the DevTools interface of an Android Chromium is the
+    abstract socket (adb forward tcp:9222 localabstract:chrome_devtools_remote).
+
+Usage:  thorium-cdp-ctl {start|heal|stop|restart|status|stop-browser|wait}
+Exit code: 0 when the CDP is healthy, 1 otherwise.
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+PKG = os.environ.get("THORIUM_PACKAGE", "org.chromium.thorium")
+ACTIVITY = os.environ.get("THORIUM_ACTIVITY", "com.google.android.apps.chrome.Main")
+SOCKET_NAME = os.environ.get("THORIUM_CDP_SOCKET", "chrome_devtools_remote")
+PORT = int(os.environ.get("THORIUM_CDP_PORT", "9222"))
+PID_FILE = os.environ.get("THORIUM_CDP_PID_FILE", "/data/local/tmp/thorium-cdp-bridge.pid")
+LOG_FILE = os.environ.get("THORIUM_CDP_LOG_FILE", "/data/local/tmp/thorium-cdp-bridge.log")
+# The flag is a no-op on Thorium 158 (measured) but is what upstream Chromium
+# uses to gate the DevTools socket, so it is passed for other builds.
+BROWSER_ARGS = os.environ.get("THORIUM_BROWSER_ARGS", "--remote-debugging-port=" + str(PORT))
+HERE = os.path.dirname(os.path.abspath(__file__))
+BRIDGE_BIN = os.environ.get("THORIUM_CDP_BRIDGE", os.path.join(HERE, "thorium-cdp-bridge"))
+AM = "/system/bin/am"
+BOOT_TIMEOUT = int(os.environ.get("THORIUM_CDP_TIMEOUT", "45"))
+
+
+def log(msg):
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+def is_root():
+    return os.geteuid() == 0
+
+
+def run(cmd, timeout=30):
+    """Run a command, escalating to root when we are not root already."""
+    if not is_root() and os.path.exists("/system/bin/su"):
+        quoted = " ".join(cmd)
+        cmd = ["/system/bin/su", "-c", quoted]
+    try:
+        return subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - diagnostics only
+        log("command failed: %s (%s)" % (" ".join(cmd), exc))
+        return None
+
+
+def socket_present():
+    """True when @chrome_devtools_remote exists in the unix socket table."""
+    try:
+        with open("/proc/net/unix") as fh:
+            return SOCKET_NAME in fh.read()
+    except OSError:
+        return False
+
+
+def probe_socket(timeout=3.0):
+    """Ask the abstract socket for /json/version.  Returns (ok, payload)."""
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect("\0" + SOCKET_NAME)
+        sock.sendall(
+            b"GET /json/version HTTP/1.1\r\nHost: localhost\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        chunks = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+        sock.close()
+    except OSError as exc:
+        return False, "socket error: %s" % exc
+    raw = b"".join(chunks).decode("utf-8", "replace")
+    if " 200 " not in raw.split("\r\n")[0]:
+        return False, raw.split("\r\n")[0] if raw else "empty answer"
+    body = raw.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw else ""
+    try:
+        info = json.loads(body)
+    except ValueError:
+        return False, "unparsable answer"
+    return True, info
+
+
+def proxy_pid():
+    try:
+        with open(PID_FILE) as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    return pid
+
+
+def proxy_port_open():
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def proxy_version(timeout=3.0):
+    """Ask the TCP front door for /json/version.  Returns (ok, payload)."""
+    url = "http://127.0.0.1:%d/json/version" % PORT
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        return True, json.loads(body)
+    except urllib.error.HTTPError as exc:
+        return False, "HTTP %s" % exc.code
+    except Exception as exc:  # noqa: BLE001 - diagnostics only
+        return False, str(exc)
+
+
+def browser_pid():
+    try:
+        out = subprocess.run(
+            ["pidof", PKG], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+        ).stdout.decode().strip()
+    except Exception:  # noqa: BLE001
+        return None
+    return out.split()[0] if out else None
+
+
+def start_proxy():
+    """Start the TCP->socket proxy if it is not running."""
+    pid = proxy_pid()
+    if pid and proxy_port_open():
+        return pid
+    try:
+        os.remove(PID_FILE)
+    except OSError:
+        pass
+    try:
+        log_f = open(LOG_FILE, "ab")
+    except OSError:
+        log_f = subprocess.DEVNULL
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, BRIDGE_BIN],
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        log("cannot start the proxy: %s" % exc)
+        return None
+    try:
+        with open(PID_FILE, "w") as fh:
+            fh.write(str(proc.pid))
+        os.chmod(PID_FILE, 0o644)
+    except OSError:
+        pass
+    for _ in range(20):
+        if proxy_port_open():
+            break
+        time.sleep(0.1)
+    return proc.pid
+
+
+def start_browser(force=False):
+    """Start Thorium.  The browser owns the DevTools socket."""
+    if not force and browser_pid():
+        return browser_pid()
+    cmd = [AM, "start", "-n", "%s/%s" % (PKG, ACTIVITY)]
+    if BROWSER_ARGS:
+        cmd += ["--es", "args", BROWSER_ARGS]
+    res = run(cmd, timeout=30)
+    if res is not None and res.returncode != 0:
+        log("am start failed (rc=%s): %s" % (res.returncode, res.stdout.decode("utf-8", "replace").strip()))
+    return None
+
+
+def wait_cdp(timeout=BOOT_TIMEOUT):
+    """Wait until the CDP answers through the proxy.  Returns (ok, detail).
+
+    The proxy forwards to the abstract socket, so an answer here PROVES that
+    the socket is there and that the browser is serving it: that is the health
+    of the CDP.  (Probing the socket directly is only a diagnostic: a stale
+    socket of a dead browser can answer the connect and then time out.)
+    """
+    deadline = time.time() + timeout
+    last = "not started"
+    while time.time() < deadline:
+        ok, payload = proxy_version()
+        if ok:
+            return True, payload
+        last = str(payload)
+        time.sleep(1.0)
+    return False, last
+
+
+def cmd_status():
+    sock_ok, sock_info = probe_socket()
+    proxy_ok, proxy_info = proxy_version()
+    pid = proxy_pid()
+    bpid = browser_pid()
+    log("package=%s browser_pid=%s" % (PKG, bpid or "none"))
+    log("socket_table=@%s %s" % (SOCKET_NAME, "present" if socket_present() else "absent"))
+    log("socket_probe=%s" % ("ok" if sock_ok else "FAIL (%s)" % sock_info))
+    log("proxy_pid=%s port_%d=%s" % (pid or "none", PORT, "open" if proxy_port_open() else "closed"))
+    log("proxy_probe=%s" % ("ok" if proxy_ok else "FAIL (%s)" % proxy_info))
+    if proxy_ok and isinstance(proxy_info, dict):
+        log("browser=%s" % proxy_info.get("Browser", "?"))
+        log("protocol=%s" % proxy_info.get("Protocol-Version", "?"))
+    # The health of the CDP is the SOCKET answering, and the proxy is the way
+    # to ask it: the TCP port of the proxy alone means nothing (the proxy
+    # outlives the browser and answers 503 forever).
+    healthy = bool(proxy_ok)
+    log("cdp=%s" % ("healthy (the socket answered)" if healthy else "DOWN"))
+    return 0 if healthy else 1
+
+
+def cmd_start():
+    """Make the CDP healthy: proxy first, then the browser (it owns the socket)."""
+    start_proxy()
+    start_browser()
+    ok, detail = wait_cdp(timeout=15)
+    if not ok and browser_pid():
+        # The browser is alive but it is not publishing the DevTools socket:
+        # restart it with the debugging flags.
+        log("the browser is alive without the socket: restarting it with %s" % BROWSER_ARGS)
+        cmd_stop_browser()
+        time.sleep(1)
+        start_browser(force=True)
+        ok, detail = wait_cdp()
+    if ok:
+        log("cdp=healthy browser=%s" % (detail.get("Browser", "?") if isinstance(detail, dict) else "?"))
+        return 0
+    log("cdp=DOWN (%s)" % detail)
+    return 1
+
+
+def cmd_stop():
+    pid = proxy_pid()
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.3)
+        except OSError:
+            pass
+    try:
+        os.remove(PID_FILE)
+    except OSError:
+        pass
+    log("stopped (old proxy pid=%s)" % pid)
+    return 0
+
+
+def cmd_stop_browser():
+    run([AM, "force-stop", PKG])
+    log("browser force-stopped")
+    return 0
+
+
+def main(argv):
+    action = argv[1] if len(argv) > 1 else "status"
+    if action in ("start", "heal"):
+        return cmd_start()
+    if action == "stop":
+        return cmd_stop()
+    if action == "restart":
+        cmd_stop()
+        return cmd_start()
+    if action == "status":
+        return cmd_status()
+    if action == "stop-browser":
+        return cmd_stop_browser()
+    if action == "wait":
+        ok, detail = wait_cdp()
+        if ok:
+            log("cdp=healthy browser=%s" % (detail.get("Browser", "?") if isinstance(detail, dict) else "?"))
+        else:
+            log("cdp=DOWN (%s)" % detail)
+        return 0 if ok else 1
+    log("Usage: thorium-cdp-ctl {start|heal|stop|restart|status|stop-browser|wait}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,97 @@
+#!/data/user/0/com.agy/files/usr/bin/python3
+"""
+Thorium Android CDP bridge: 127.0.0.1:9222 <-> @chrome_devtools_remote (abstract AF_UNIX).
+
+Allows non-root MCP servers (chrome-devtools-mcp, thorium-superpowers-mcp) and the
+Rust bridge to reach Thorium over plain HTTP + WebSocket with near-zero CPU/RAM.
+
+The socket belongs to the Thorium browser process: when the phone freezes or
+kills the browser, the socket disappears and this proxy answers 503.  The
+controller (thorium-cdp-ctl) is the one that restarts the browser.
+"""
+
+import asyncio
+import os
+import signal
+import socket
+import sys
+
+BIND_HOST = "127.0.0.1"
+BIND_PORT = int(os.environ.get("THORIUM_CDP_PORT", "9222"))
+UNIX_ADDR = "\0" + os.environ.get("THORIUM_CDP_SOCKET", "chrome_devtools_remote")
+SOCKET_NAME = UNIX_ADDR[1:]
+
+
+async def pipe(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def handle_client(tcp_reader, tcp_writer):
+    unix_writer = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        await loop.sock_connect(sock, UNIX_ADDR)
+        unix_reader, unix_writer = await asyncio.open_connection(sock=sock)
+    except Exception as exc:
+        err_body = (
+            '{"error":"Thorium CDP socket unavailable: %s",'
+            '"socket":"@%s","hint":"run thorium-cdp-ctl heal to restart the browser"}'
+            % (exc, SOCKET_NAME)
+        ).encode()
+        resp = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Connection: close\r\n"
+            + f"Content-Length: {len(err_body)}\r\n\r\n".encode()
+            + err_body
+        )
+        try:
+            tcp_writer.write(resp)
+            await tcp_writer.drain()
+            tcp_writer.close()
+        except Exception:
+            pass
+        return
+
+    t1 = asyncio.create_task(pipe(tcp_reader, unix_writer))
+    t2 = asyncio.create_task(pipe(unix_reader, tcp_writer))
+    await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+    for t in (t1, t2):
+        t.cancel()
+    for w in (tcp_writer, unix_writer):
+        try:
+            w.close()
+        except Exception:
+            pass
+
+
+async def main():
+    server = await asyncio.start_server(handle_client, BIND_HOST, BIND_PORT, reuse_address=True)
+    loop = asyncio.get_running_loop()
+    stop_evt = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_evt.set)
+        except NotImplementedError:
+            pass
+    async with server:
+        await stop_evt.wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

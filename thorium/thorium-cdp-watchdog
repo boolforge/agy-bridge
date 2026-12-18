@@ -1,0 +1,83 @@
+#!/system/bin/sh
+# Thorium CDP watchdog: keeps the DevTools socket of Thorium alive.
+#
+# WHY: the phone freezes the cached apps under memory pressure.  The bridge
+# (agy-bridged) is OOM-protected (oom_score_adj=-1000) but the Thorium browser
+# is NOT, so the browser dies and the DevTools socket @chrome_devtools_remote
+# disappears -- while the TCP proxy stays up and answers HTTP 503 forever.
+# This loop calls the controller (thorium-cdp-ctl heal), which restarts the
+# browser and blocks until the CDP answers again.
+#
+# USAGE: thorium-cdp-watchdog {start|stop|status|run}
+# TO REMOVE IT: <prefix>/bin/thorium-cdp-watchdog stop
+#
+HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+[ -z "$HERE" ] && HERE=/data/user/0/com.agy/files/usr/bin
+PREFIX_DIR="${PREFIX:-$(dirname "$HERE")}"
+HOME_DIR="${HOME:-/data/user/0/com.agy/files}"
+CTL="$HERE/thorium-cdp-ctl"
+PID_FILE="${THORIUM_WATCHDOG_PID_FILE:-$HOME_DIR/agy-bridge/thorium-cdp-watchdog.pid}"
+LOG_FILE="${THORIUM_WATCHDOG_LOG_FILE:-$HOME_DIR/agy-bridge/thorium-cdp-watchdog.log}"
+INTERVAL="${THORIUM_WATCHDOG_INTERVAL:-30}"
+
+export PREFIX="$PREFIX_DIR"
+export HOME="$HOME_DIR"
+export PATH="$PREFIX_DIR/bin:/system/bin:/vendor/bin:$PATH"
+export LD_LIBRARY_PATH="$PREFIX_DIR/lib"
+
+# The browser is started through "am": that needs the platform am, NOT the
+# Termux one (the Termux am has no force-stop and no service commands), and it
+# needs root on Android 10+ to start an activity from the background.
+if [ "$(id -u)" != "0" ] && [ -x /system/bin/su ]; then
+  exec /system/bin/su -c "cd / && exec $0 $*"
+fi
+
+is_running() {
+  [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
+}
+
+do_heal() {
+  echo "$(date -u +%FT%TZ) the CDP is down: healing (browser + proxy)" >>"$LOG_FILE"
+  "$CTL" heal >>"$LOG_FILE" 2>&1
+  echo "$(date -u +%FT%TZ) heal finished (rc=$?)" >>"$LOG_FILE"
+}
+
+case "${1:-run}" in
+  start)
+    if is_running; then
+      echo "[ok] Thorium CDP watchdog already running (PID $(cat "$PID_FILE"))"
+      exit 0
+    fi
+    mkdir -p "$(dirname "$PID_FILE")" 2>/dev/null || true
+    setsid "$0" run </dev/null >>"$LOG_FILE" 2>&1 &
+    echo $! >"$PID_FILE"
+    sleep 0.3
+    echo "[ok] Thorium CDP watchdog started (PID $(cat "$PID_FILE"))"
+    ;;
+  stop)
+    if is_running; then
+      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+      echo "[ok] Thorium CDP watchdog stopped (PID $(cat "$PID_FILE"))"
+    else
+      echo "[ok] Thorium CDP watchdog was not running"
+    fi
+    rm -f "$PID_FILE"
+    ;;
+  status)
+    is_running && echo "running (PID $(cat "$PID_FILE"))" || echo "stopped"
+    ;;
+  run)
+    mkdir -p "$(dirname "$PID_FILE")" 2>/dev/null || true
+    echo $$ >"$PID_FILE"
+    while true; do
+      sleep "$INTERVAL"
+      if ! "$CTL" status >/dev/null 2>&1; then
+        do_heal
+      fi
+    done
+    ;;
+  *)
+    echo "Usage: thorium-cdp-watchdog {start|stop|status|run}"
+    exit 1
+    ;;
+esac
