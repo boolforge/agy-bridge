@@ -899,15 +899,26 @@ fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &st
     let mut direct = cdp_unix_connect().ok();
     if direct.is_none() {
         // 2. LAZY: the browser starts with the first client (it is 12
-        //    processes and ~1 GB of RSS when it runs for nothing).
-        if !deploy_in_flight(&cfg.state) {
-            start_browser();
-        }
-        for _ in 0..45 {
-            thread::sleep(Duration::from_secs(1));
-            if let Ok(s) = cdp_unix_connect() {
-                direct = Some(s);
-                break;
+        //    processes and ~1 GB of RSS when it runs for nothing).  If it
+        //    cannot be started (there is no "am": a CI runner, a device
+        //    without the browser) the answer is immediate: the client must
+        //    not wait for a browser that will never come.
+        let started = if !deploy_in_flight(&cfg.state) {
+            start_browser()
+        } else {
+            false
+        };
+        if started {
+            let wait = std::env::var("THORIUM_CDP_HEAL_TIMEOUT")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(45);
+            for _ in 0..wait {
+                thread::sleep(Duration::from_secs(1));
+                if let Ok(s) = cdp_unix_connect() {
+                    direct = Some(s);
+                    break;
+                }
             }
         }
     }
