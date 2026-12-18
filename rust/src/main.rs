@@ -2,6 +2,7 @@
 //! Root/Shizuku Device Controller, Thorium CDP Proxy & Self-Healing Android Supervisor.
 
 mod install;
+mod profile;
 
 use std::collections::HashMap;
 use std::env;
@@ -1049,6 +1050,9 @@ fn main() {
     let argv: Vec<String> = env::args().collect();
     if argv.len() > 1 && argv[1] == "install" {
         std::process::exit(install::run(&argv[2..]));
+    }
+    if argv.len() > 1 && argv[1] == "profile" {
+        std::process::exit(profile::run(&argv[2..]));
     }
     let home = env::var("HOME").unwrap_or_else(|_| "/data/user/0/com.agy/files".into());
     let prefix = env::var("PREFIX").unwrap_or_else(|_| format!("{}/usr", home));
