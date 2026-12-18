@@ -407,7 +407,7 @@ You have **FULL ROOT & REMOTE CONTROL** of my Android device via \`agy-bridge\` 
 
 ### 3. MCP Servers & Thorium CDP
 All work on BOTH \`${ts_dns_url:-${ts_url:-$base_url}}\` (Tailscale) and \`${tunnel_url:-$base_url}\` (Cloudflare HTTPS):
-- **Device MCP** (\`shell_exec\` w/ \`as_root\` & \`as_shizuku\`, \`read_file\`, \`write_file\`, \`list_dir\`, \`device_stats\`):
+- **Device MCP** (19 native Rust tools: \`shell_exec\` w/ \`as_root\` & \`as_shizuku\`, \`ui_tree\`, \`mobile_action\`, \`open_app\`, \`screen_capture\`, \`device_doctor\`, \`memory_note\`, \`packages\`, \`notify\`, \`net_info\`, \`process_ctl\`, \`logcat_tail\`, \`settings_ctl\`, \`intent_send\`, \`clipboard\`, \`read_file\`, \`write_file\`, \`list_dir\`, \`device_stats\`):
   - Streamable HTTP: \`POST $base_url/mcp/device\`
 - **Thorium DevTools MCP** (browser automation, DOM, screenshots, network, console, extensions):
   - \`POST $base_url/mcp/thorium-devtools\`
@@ -417,7 +417,7 @@ All work on BOTH \`${ts_dns_url:-${ts_url:-$base_url}}\` (Tailscale) and \`${tun
   - \`$base_url/cdp/json/version?token=$token\`
 
 ### 4. Architecture, Resilience & Agent Recommendations
-- **Self-Healing Stack**: \`agy-bridged\` (Rust, 417 KB, ~3.5 MB RSS, \`oom_score_adj=-1000\`) + \`cloudflared\` (detached via \`setsid\`) + \`agy-daemon\` watchdog + Magisk \`/data/adb/service.d/99-agy-bridge.sh\` boot hook.
+- **Self-Healing Stack**: \`agy-bridged\` v5.2 (Rust, ~438 KB binary, ~0.76 MB PSS, **root cgroup \`0::/\`**, \`oom_score_adj=-1000\`, zero-blocking 64KB offload, 10k-fuzz verified) + \`cloudflared\` (root cgroup \`0::/\`) + Magisk \`/data/adb/service.d/99-agy-bridge.sh\` boot hook.
 - **First Step**: Always verify \`GET $base_url/health\` (no auth). If unreachable, try the alternate URL (Tailscale MagicDNS vs Cloudflare Tunnel) or fetch the latest locator JSON from Private Gist \`${gist_id:-none}\`.
 - **Recovery / Backups / Experiments**: Use \`shell_exec\` with \`"as_root": true\` for \`pm\`, \`am\`, \`input\`, \`dumpsys\`, \`logcat\`, backups, or restarting services (\`agy-bridge restart\`).
 - **Android \`noexec\` Rule**: On \`/storage/emulated/0\`, always invoke scripts explicitly (\`bash script.sh\`, \`python3 script.py\`).
