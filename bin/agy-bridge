@@ -63,6 +63,78 @@ is_port_open() {
   curl -sf --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1
 }
 
+# ---------------------------------------------------------------------------
+# Thorium CDP: the controller, the TCP proxy and the watchdog.
+#
+# The DevTools socket @chrome_devtools_remote belongs to the Thorium BROWSER
+# PROCESS: it exists only while that process lives.  The phone freezes the
+# cached apps under memory pressure and the browser is not OOM-protected (the
+# bridge is), so the browser dies and every /cdp route answers 503 while the
+# TCP proxy stays up.  The controller heals it (browser + proxy) and the
+# watchdog repeats the healing for good.
+# ---------------------------------------------------------------------------
+install_thorium_cdp() {
+  local src_dir backup_dir py tmp
+  src_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  backup_dir="$BRIDGE_DIR/backups/thorium-cdp-$(date -u +%Y%m%dT%H%M%SZ)"
+  py="$PREFIX_DIR/bin/python3"
+  [ -x "$py" ] || py="$(command -v python3 || true)"
+  local f installed=0 src dst
+  for f in thorium-cdp-ctl thorium-cdp-bridge thorium-cdp-watchdog; do
+    src="$src_dir/$f"
+    dst="$PREFIX_DIR/bin/$f"
+    [ -f "$src" ] || continue
+    # The installer usually lives in $PREFIX_DIR/bin itself: never copy a file
+    # onto itself (cp would fail and abort the whole start).
+    if [ "$(readlink -f "$src" 2>/dev/null || echo "$src")" != "$(readlink -f "$dst" 2>/dev/null || echo "$dst")" ]; then
+      if [ -f "$dst" ] && ! cmp -s "$src" "$dst"; then
+        mkdir -p "$backup_dir"
+        cp "$dst" "$backup_dir/$f"
+        echo "[ok] previous $f backed up in $backup_dir"
+      fi
+      cp "$src" "$dst"
+    fi
+    chmod 755 "$dst"
+    # Android has no /usr/bin/env: point the python shebang at the local one.
+    if [ -n "$py" ] && head -1 "$PREFIX_DIR/bin/$f" | grep -q '^#!.*python'; then
+      tmp="$(mktemp)"
+      printf '#!%s\n' "$py" >"$tmp"
+      tail -n +2 "$PREFIX_DIR/bin/$f" >>"$tmp"
+      cat "$tmp" >"$PREFIX_DIR/bin/$f"
+      rm -f "$tmp"
+    fi
+    installed=$((installed + 1))
+  done
+  [ "$installed" -gt 0 ] && echo "[ok] Thorium CDP scripts installed ($installed)"
+  return 0
+}
+
+start_thorium_watchdog() {
+  if [ -x "$PREFIX_DIR/bin/thorium-cdp-watchdog" ]; then
+    "$PREFIX_DIR/bin/thorium-cdp-watchdog" start || true
+  fi
+}
+
+stop_thorium_watchdog() {
+  if [ -x "$PREFIX_DIR/bin/thorium-cdp-watchdog" ]; then
+    "$PREFIX_DIR/bin/thorium-cdp-watchdog" stop || true
+  fi
+}
+
+heal_thorium_cdp() {
+  if [ -x "$PREFIX_DIR/bin/thorium-cdp-ctl" ]; then
+    "$PREFIX_DIR/bin/thorium-cdp-ctl" heal || true
+  fi
+}
+
+# Same heal, but in the background: the controller blocks until the CDP
+# answers (up to 45 s) and the start sequence must not wait for it.
+heal_thorium_cdp_async() {
+  if [ -x "$PREFIX_DIR/bin/thorium-cdp-ctl" ]; then
+    setsid sh -c "$PREFIX_DIR/bin/thorium-cdp-ctl heal >>'$BRIDGE_DIR/thorium-cdp-heal.log' 2>&1" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
 ensure_dropbear_keys() {
   if [ ! -f "$DROPBEAR_DIR/ed25519_host_key" ]; then
     "$PREFIX_DIR/bin/dropbearkey" -t ed25519 -f "$DROPBEAR_DIR/ed25519_host_key" >/dev/null 2>&1 || return 1
@@ -122,16 +194,24 @@ start_gateway() {
     echo "[ok] MCP Gateway already healthy on :$MCP_PORT"
     return 0
   fi
+  local bin_cmd
   if [ -x "$PREFIX_DIR/bin/agy-bridged" ]; then
-    setsid "$PREFIX_DIR/bin/agy-bridged" </dev/null >>"$GATEWAY_LOG" 2>&1 &
+    bin_cmd="$PREFIX_DIR/bin/agy-bridged"
   else
-    setsid "$PREFIX_DIR/bin/node" "$BRIDGE_DIR/gateway.mjs" </dev/null >>"$GATEWAY_LOG" 2>&1 &
+    bin_cmd="$PREFIX_DIR/bin/node $BRIDGE_DIR/gateway.mjs"
   fi
-  echo $! >"$GATEWAY_PID_FILE"
+  if [ -x /system/bin/su ]; then
+    /system/bin/su -c "HOME=$HOME_DIR PREFIX=$PREFIX_DIR LD_LIBRARY_PATH=$PREFIX_DIR/lib PATH=$PREFIX_DIR/bin:/system/bin:/vendor/bin $bin_cmd </dev/null >>$GATEWAY_LOG 2>&1 &"
+    sleep 0.4
+    /system/bin/su -c "pidof agy-bridged" 2>/dev/null | awk '{print $1}' >"$GATEWAY_PID_FILE" || true
+  else
+    setsid $bin_cmd </dev/null >>"$GATEWAY_LOG" 2>&1 &
+    echo $! >"$GATEWAY_PID_FILE"
+  fi
   local i
   for i in 1 2 3 4 5; do
     if is_port_open "$MCP_PORT"; then
-      echo "[ok] MCP Gateway started (PID $(cat "$GATEWAY_PID_FILE")) on :$MCP_PORT"
+      echo "[ok] MCP Gateway started (PID $(cat "$GATEWAY_PID_FILE" 2>/dev/null)) on :$MCP_PORT [root-cgroup 0::/]"
       return 0
     fi
     sleep 0.3
@@ -150,14 +230,20 @@ start_tunnel() {
   fi
   : >"$TUNNEL_LOG"
   rm -f "$TUNNEL_URL_FILE"
-  setsid env GODEBUG=netdns=cgo "$PREFIX_DIR/bin/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$MCP_PORT" </dev/null >>"$TUNNEL_LOG" 2>&1 &
-  echo $! >"$TUNNEL_PID_FILE"
+  if [ -x /system/bin/su ]; then
+    /system/bin/su -c "GODEBUG=netdns=cgo LD_LIBRARY_PATH=$PREFIX_DIR/lib $PREFIX_DIR/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:$MCP_PORT </dev/null >>$TUNNEL_LOG 2>&1 &"
+    sleep 0.3
+    /system/bin/su -c "pidof cloudflared" 2>/dev/null | awk '{print $1}' >"$TUNNEL_PID_FILE" || true
+  else
+    setsid env GODEBUG=netdns=cgo "$PREFIX_DIR/bin/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$MCP_PORT" </dev/null >>"$TUNNEL_LOG" 2>&1 &
+    echo $! >"$TUNNEL_PID_FILE"
+  fi
   local i url=""
   for i in $(seq 1 20); do
     url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$TUNNEL_LOG" | head -n 1 || true)
     if [ -n "$url" ]; then
       echo "$url" >"$TUNNEL_URL_FILE"
-      echo "[ok] Cloudflare Tunnel live: $url"
+      echo "[ok] Cloudflare Tunnel live: $url [root-cgroup]"
       return 0
     fi
     sleep 0.5
@@ -202,6 +288,7 @@ EOF
 }
 
 stop_all() {
+  stop_thorium_watchdog
   for pf in "$GATEWAY_PID_FILE" "$DROPBEAR_PID_FILE" "$TUNNEL_PID_FILE"; do
     if is_running "$pf"; then
       kill "$(cat "$pf")" 2>/dev/null || true
@@ -226,6 +313,13 @@ show_status() {
   is_running "$TUNNEL_PID_FILE" && echo "CF Tunnel   : RUNNING ($tunnel_url)" || echo "CF Tunnel   : STOPPED"
   is_running "$DROPBEAR_PID_FILE" && echo "SSH Server  : RUNNING on 0.0.0.0:$SSH_PORT" || echo "SSH Server  : STOPPED"
   echo "ADB TCP     : port $(getprop service.adb.tcp.port 2>/dev/null || echo 'off')"
+  if [ -x "$PREFIX_DIR/bin/thorium-cdp-ctl" ]; then
+    echo "Thorium CDP :"
+    "$PREFIX_DIR/bin/thorium-cdp-ctl" status 2>/dev/null | sed 's/^/  /' || true
+  fi
+  if [ -x "$PREFIX_DIR/bin/thorium-cdp-watchdog" ]; then
+    echo "CDP Watchdog: $("$PREFIX_DIR/bin/thorium-cdp-watchdog" status 2>/dev/null || echo unknown)"
+  fi
   echo "Tailscale IP: ${ts_ip:-none}"
   echo "LAN IP      : ${lan_ip:-none}"
   echo "Beacon Gist : ${gist_id:-none}"
@@ -346,10 +440,13 @@ export_prompt() {
 
 case "${1:-status}" in
   start|ensure)
+    install_thorium_cdp
     start_gateway
     start_tunnel
     start_ssh
     start_adb_tcp
+    start_thorium_watchdog
+    heal_thorium_cdp_async
     [ "${1:-}" = "start" ] && sync_beacon
     export_prompt
     ;;
@@ -363,10 +460,13 @@ case "${1:-status}" in
   restart)
     stop_all
     sleep 0.3
+    install_thorium_cdp
     start_gateway
     start_tunnel
     start_ssh
     start_adb_tcp
+    start_thorium_watchdog
+    heal_thorium_cdp_async
     sync_beacon
     ;;
   status)
