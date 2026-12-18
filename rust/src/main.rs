@@ -757,16 +757,14 @@ fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &st
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 
 static REQ_TOTAL: AtomicU64 = AtomicU64::new(0);
 static REQ_ERR: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CONNS: AtomicU64 = AtomicU64::new(0);
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const WORKER_COUNT: usize = 4;
-const WORKER_STACK_BYTES: usize = 128 * 1024;
+const MAX_BODY_BYTES: usize = 512 * 1024;
+const MAX_CONCURRENT: u64 = 8;
 
 fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
     ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
@@ -822,7 +820,7 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     if path == "/health" {
         let body = format!(
-            r#"{{"ok":true,"service":"agy-bridged","version":"3.0.0","pid":{},"rss_kb":{},"uptime_s":{},"req_total":{},"req_err":{},"active_conns":{}}}"#,
+            r#"{{"ok":true,"service":"agy-bridged","version":"5.3.0","pid":{},"rss_kb":{},"uptime_s":{},"req_total":{},"req_err":{},"active_conns":{}}}"#,
             std::process::id(),
             read_rss_kb(),
             cfg.started_at.elapsed().as_secs(),
@@ -853,8 +851,8 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     if path == "/info" {
         let info = format!(
-            r#"{{"ok":true,"service":"agy-bridged","version":"3.0.0","rss_kb":{},"uptime_s":{},"workers":{},"servers":["device","thorium-devtools","thorium-superpowers"],"endpoints":{{"streamableHttp":"/mcp/<server>","cdp":"/cdp/json/version"}},"sshPort":8022,"adbPort":5555}}"#,
-            read_rss_kb(), cfg.started_at.elapsed().as_secs(), WORKER_COUNT
+            r#"{{"ok":true,"service":"agy-bridged","version":"5.3.0","rss_kb":{},"uptime_s":{},"max_concurrent":{},"servers":["device","thorium-devtools","thorium-superpowers"],"endpoints":{{"streamableHttp":"/mcp/<server>","cdp":"/cdp/json/version"}},"sshPort":8022,"adbPort":5555}}"#,
+            read_rss_kb(), cfg.started_at.elapsed().as_secs(), MAX_CONCURRENT
         );
         write_http(&mut stream, "200 OK", "application/json", &info);
         ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
