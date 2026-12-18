@@ -2,8 +2,11 @@
 //! Root/Shizuku Device Controller, Thorium CDP Proxy & Self-Healing Android Supervisor.
 
 mod cdp;
+mod cloudflare;
 mod install;
 mod mcp;
+mod path_jail;
+mod migrate;
 mod stack;
 mod profile;
 
@@ -683,47 +686,40 @@ fn handle_device_mcp(cfg: &Config, req: &Json) -> Option<String> {
                 "read_file" => {
                     let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("");
                     let max_b = args.and_then(|a| a.get("max_bytes")).and_then(|v| v.as_u64()).unwrap_or(100_000) as usize;
-                    match fs::read(path) {
-                        Ok(bytes) => {
-                            let slice = &bytes[..bytes.len().min(max_b)];
-                            (false, String::from_utf8_lossy(slice).into_owned())
-                        }
-                        Err(e) => (true, format!("Read error: {}", e)),
+                    // THE JAIL: the path of the caller is resolved and checked
+                    // against the roots BEFORE the disk is touched (the
+                    // traversal and the symlink that points outside are
+                    // REJECTED, not trimmed).
+                    let roots = path_jail::default_roots(&cfg.state, &cfg.prefix);
+                    match path_jail::resolve_existing_path(&roots, path) {
+                        Ok(safe) => match fs::read(&safe) {
+                            Ok(bytes) => {
+                                let slice = &bytes[..bytes.len().min(max_b)];
+                                (false, String::from_utf8_lossy(slice).into_owned())
+                            }
+                            Err(e) => (true, format!("Read error: {}", e)),
+                        },
+                        Err(e) => (true, format!("the path is refused by the jail: {}", e)),
                     }
                 }
                 "write_file" => {
                     let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or("");
                     let content = args.and_then(|a| a.get("content")).and_then(|v| v.as_str()).unwrap_or("");
-                    if let Some(parent) = Path::new(path).parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    match fs::write(path, content) {
-                        Ok(_) => (false, format!("Wrote {} bytes to {}", content.len(), path)),
-                        Err(e) => (true, format!("Write error: {}", e)),
-                    }
-                }
-                "list_dir" => {
-                    let path = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()).unwrap_or(&cfg.home);
-                    match fs::read_dir(path) {
-                        Ok(entries) => {
-                            let mut arr = Vec::new();
-                            for e in entries.flatten() {
-                                let name = e.file_name().to_string_lossy().into_owned();
-                                let kind = match e.file_type() {
-                                    Ok(ft) if ft.is_dir() => "dir",
-                                    Ok(ft) if ft.is_symlink() => "symlink",
-                                    _ => "file",
-                                };
-                                arr.push(Json::Obj(vec![
-                                    ("name".into(), Json::Str(name)),
-                                    ("type".into(), Json::Str(kind.into())),
-                                ]));
+                    let roots = path_jail::default_roots(&cfg.state, &cfg.prefix);
+                    match path_jail::resolve_write_path(&roots, path) {
+                        Ok(safe) => {
+                            if let Some(parent) = safe.parent() {
+                                let _ = fs::create_dir_all(parent);
                             }
-                            (false, Json::Arr(arr).to_json_string())
+                            match fs::write(&safe, content) {
+                                Ok(_) => (false, format!("Wrote {} bytes to {}", content.len(), safe.display())),
+                                Err(e) => (true, format!("Write error: {}", e)),
+                            }
                         }
-                        Err(e) => (true, format!("List error: {}", e)),
+                        Err(e) => (true, format!("the path is refused by the jail: {}", e)),
                     }
                 }
+                "list_dir" => list_dir_jailed(cfg, args),
                 "device_stats" => {
                     let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default()
                         .lines().take(3).collect::<Vec<_>>().join(" | ");
@@ -1385,5 +1381,37 @@ mod fuzz_tests {
                 let _ = parsed.to_json_string();
             }
         }
+    }
+}
+
+/// The list of a directory, THROUGH THE JAIL.
+fn list_dir_jailed(cfg: &Config, args: Option<&Json>) -> (bool, String) {
+    let asked = args
+        .and_then(|a| a.get("path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&cfg.home);
+    let roots = path_jail::default_roots(&cfg.state, &cfg.prefix);
+    let safe = match path_jail::resolve_existing_path(&roots, asked) {
+        Ok(p) => p,
+        Err(e) => return (true, format!("the path is refused by the jail: {}", e)),
+    };
+    match fs::read_dir(&safe) {
+        Ok(entries) => {
+            let mut arr = Vec::new();
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let kind = match e.file_type() {
+                    Ok(ft) if ft.is_dir() => "dir",
+                    Ok(ft) if ft.is_symlink() => "symlink",
+                    _ => "file",
+                };
+                arr.push(Json::Obj(vec![
+                    ("name".into(), Json::Str(name)),
+                    ("type".into(), Json::Str(kind.into())),
+                ]));
+            }
+            (false, Json::Arr(arr).to_json_string())
+        }
+        Err(e) => (true, format!("List error: {}", e)),
     }
 }
