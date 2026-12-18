@@ -47,13 +47,19 @@ jobs:
 
       - name: the Android binary (the phone never builds anything)
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;27.2.12479018" >/dev/null || true
-          NDK="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
-          if [ ! -d "$NDK" ]; then
-            NDK=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | tail -1)
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "ndk;27.2.12479018" >/dev/null || true
           fi
-          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | tail -1)
+          if [ -z "$NDK" ]; then
+            echo "::error::there is no NDK in the runner"
+            exit 1
+          fi
+          echo "the NDK is $NDK"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android-clang" >> "$GITHUB_ENV"
           echo "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
           rustup target add aarch64-linux-android
           cargo build --release --target aarch64-linux-android --manifest-path rust/Cargo.toml

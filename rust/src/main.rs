@@ -12,8 +12,6 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -845,17 +843,14 @@ fn heal_thorium_cdp(cfg: &Config) -> bool {
     matches!(status, Ok(s) if s.success())
 }
 
-/// The DevTools socket of the browser of Thorium: an ABSTRACT unix socket
-/// (its name has no slash).  The daemon talks to it DIRECTLY, so the CDP of
-/// the bridge does not depend on the python proxy, nor on the directory of the
-/// app: the bridge is the daemon, and nothing else.
-fn cdp_unix_connect() -> std::io::Result<UnixStream> {
-    let name = env::var("THORIUM_CDP_SOCKET")
-        .unwrap_or_else(|_| "chrome_devtools_remote".to_string());
-    // the name of an abstract socket has no slash: it is the name of the
-    // socket of the browser, exactly as it is in /proc/net/unix
-    let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
-    UnixStream::connect_addr(&addr)
+/// The DevTools of the browser of Thorium.  The daemon talks to it DIRECTLY,
+/// so the CDP of the bridge does not depend on the python proxy, nor on the
+/// directory of the app: the bridge is the daemon, and nothing else.
+///
+/// The port is the one of the flags file (the abstract socket of Android
+/// cannot be reached from Rust: its API is linux-only).
+fn cdp_unix_connect() -> std::io::Result<TcpStream> {
+    TcpStream::connect(("127.0.0.1", cdp::tcp_port()))
 }
 
 /// The lean flags of the browser.  This build IGNORES the "args" intent extra
