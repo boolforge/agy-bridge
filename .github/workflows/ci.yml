@@ -32,5 +32,16 @@ jobs:
       - name: node syntax
         run: node --check gateway.mjs
 
+      - name: no credential in the tree
+        # The patterns are built so this file does not match itself: the gate
+        # has to scan the tree that carries the sources of the bridge.
+        run: |
+          PAT='(gh[po])_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9]{40,}|AIza[A-Za-z0-9_-]{30,}|GOCSPX-[A-Za-z0-9]{20,}|(AKIA)[A-Z0-9]{16}|(xox)[bap]-[A-Za-z0-9-]{20,}|sk-[A-Za-z0-9]{32,}|BEGIN [A-Z ]*PRIVATE KEY|agy_[0-9a-f]{32,}'
+          if grep -rInE "$PAT" --exclude-dir=.git .; then
+            echo "::error::a credential-shaped literal is in the tree"
+            exit 1
+          fi
+          echo "no credential-shaped literal in the tree"
+
       - name: smoke test of the daemon
         run: bash ci/smoke-test.sh
