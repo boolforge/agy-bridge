@@ -9,6 +9,8 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -840,9 +842,105 @@ fn heal_thorium_cdp(cfg: &Config) -> bool {
     matches!(status, Ok(s) if s.success())
 }
 
+/// The DevTools socket of the browser of Thorium: an ABSTRACT unix socket
+/// (its name has no slash).  The daemon talks to it DIRECTLY, so the CDP of
+/// the bridge does not depend on the python proxy, nor on the directory of the
+/// app: the bridge is the daemon, and nothing else.
+fn cdp_unix_connect() -> std::io::Result<UnixStream> {
+    let name = env::var("THORIUM_CDP_SOCKET")
+        .unwrap_or_else(|_| "chrome_devtools_remote".to_string());
+    // the name of an abstract socket has no slash: it is the name of the
+    // socket of the browser, exactly as it is in /proc/net/unix
+    let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
+    UnixStream::connect_addr(&addr)
+}
+
+/// The lean flags of the browser.  This build IGNORES the "args" intent extra
+/// (measured), so they go in the file that Chromium reads on Android.
+const DEFAULT_BROWSER_FLAGS: &str = "--renderer-process-limit=2 --js-flags=--max-old-space-size=96 --disable-background-networking --disable-sync --disable-default-apps --no-first-run --disable-features=Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion --disk-cache-size=2097152 --media-cache-size=1048576";
+
+/// Start the browser of Thorium.  The daemon is root, so it can do it
+/// itself: the bridge does not need the controller (a python script of the
+/// app's directory) for it.
+fn start_browser() -> bool {
+    let flags = env::var("THORIUM_BROWSER_FLAGS")
+        .unwrap_or_else(|_| DEFAULT_BROWSER_FLAGS.to_string());
+    if !flags.is_empty() {
+        let _ = fs::write("/data/local/tmp/chrome-command-line", format!("{}
+", flags));
+    }
+    let pkg = env::var("THORIUM_PACKAGE").unwrap_or_else(|_| "org.chromium.thorium".to_string());
+    let activity = env::var("THORIUM_ACTIVITY")
+        .unwrap_or_else(|_| "com.google.android.apps.chrome.Main".to_string());
+    Command::new("/system/bin/am")
+        .args(["start", "-n", &format!("{}/{}", pkg, activity)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Stop the browser of Thorium (it is a gigabyte of RAM when nobody uses it).
+fn stop_browser() -> bool {
+    let pkg = env::var("THORIUM_PACKAGE").unwrap_or_else(|_| "org.chromium.thorium".to_string());
+    Command::new("/system/bin/am")
+        .args(["force-stop", &pkg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &str, headers: &HashMap<String, String>, body: &[u8]) {
+    // 1. the DevTools socket DIRECTLY: the daemon IS the proxy, so the CDP
+    //    does not need the python proxy nor the directory of the app.
+    let mut direct = cdp_unix_connect().ok();
+    if direct.is_none() {
+        // 2. LAZY: the browser starts with the first client (it is 12
+        //    processes and ~1 GB of RSS when it runs for nothing).
+        if !deploy_in_flight(&cfg.state) {
+            start_browser();
+        }
+        for _ in 0..45 {
+            thread::sleep(Duration::from_secs(1));
+            if let Ok(s) = cdp_unix_connect() {
+                direct = Some(s);
+                break;
+            }
+        }
+    }
+    if let Some(mut up) = direct {
+        let mut req_head = format!("{} {} HTTP/1.1
+Host: chrome_devtools_remote
+", method, target_path);
+        for (k, v) in headers {
+            if k != "host" {
+                req_head.push_str(&format!("{}: {}
+", k, v));
+            }
+        }
+        req_head.push_str("
+");
+        if up.write_all(req_head.as_bytes()).is_err()
+            || (!body.is_empty() && up.write_all(body).is_err())
+        {
+            return;
+        }
+        let _ = client.set_read_timeout(None);
+        let _ = up.set_read_timeout(None);
+        if let (Ok(mut c2), Ok(mut u2)) = (client.try_clone(), up.try_clone()) {
+            let t = thread::spawn(move || { let _ = std::io::copy(&mut c2, &mut u2); });
+            let _ = std::io::copy(&mut up, &mut client);
+            let _ = t.join();
+        }
+        return;
+    }
+
+    // 3. the fallback: the proxy of the bridge (the MCP servers use it).
     let addr = format!("127.0.0.1:{}", cfg.cdp_port);
-    let mut last_err = "connection refused".to_string();
+    let mut last_err = "the browser does not serve the DevTools socket".to_string();
     let mut upstream = match TcpStream::connect(&addr) {
         Ok(s) => Some(s),
         Err(e) => { last_err = e.to_string(); None }
@@ -851,7 +949,7 @@ fn proxy_cdp(mut client: TcpStream, cfg: &Config, method: &str, target_path: &st
         // The proxy is down, or it is up but the browser behind it is dead (the
         // phone freezes the cached apps and the browser is not OOM-protected):
         // heal both and wait for the socket to be back.
-        if !deploy_in_flight(&cfg.home) {
+        if !deploy_in_flight(&cfg.state) {
             let _ = heal_thorium_cdp(cfg);
         }
         for _ in 0..6 {
@@ -916,6 +1014,15 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// How long the browser stays up after the last client (it is 12 processes
+/// and ~1 GB of RSS when it runs for nothing).
+fn cdp_idle_window() -> u64 {
+    std::env::var("AGY_CDP_IDLE_WINDOW")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300)
 }
 
 /// True when a client used the CDP recently.
@@ -1140,6 +1247,13 @@ fn main() {
                 Some(_) => {
                     CDP_OK.store(true, Ordering::Relaxed);
                     fails = 0;
+                    // IDLE: nobody is using the CDP any more, so the browser
+                    // goes down (it is a gigabyte of RAM and a quarter of the
+                    // CPU of the phone when it runs for nothing).
+                    let idle = cdp_idle_window();
+                    if idle > 0 && !cdp_client_recent(idle) && thorium_socket_present() {
+                        stop_browser();
+                    }
                 }
                 None => {
                     fails += 1;
