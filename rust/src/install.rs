@@ -229,45 +229,7 @@ done
     )
 }
 
-const HOOK_BRIDGE_UNUSED: &str = r#"#!/system/bin/sh
-# Auto-start agy-bridge on Android boot (independent of the Antigravity app).
-# It waits for the boot AND for the network: at the boot there is none, and a
-# connector that starts without it dies (measured 2026-12-18 on the SM-G998B).
-while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done
-sleep 20
-i=0
-while [ "$i" -lt 30 ]; do
-  if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; then break; fi
-  i=$((i + 1))
-  sleep 5
-done
-am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver >/dev/null 2>&1 || true
-HOME=/data/user/0/com.agy/files PREFIX=/data/user/0/com.agy/files/usr \
-LD_LIBRARY_PATH=/data/user/0/com.agy/files/usr/lib \
-PATH=/data/user/0/com.agy/files/usr/bin:/system/bin \
-  /data/user/0/com.agy/files/usr/bin/agy-bridge start >/dev/null 2>&1 &
-"#;
 
-const HOOK_TUNNEL_WATCH: &str = r#"#!/system/bin/sh
-# The watcher of the public door: the phone has to heal its own tunnel.
-#
-# MEASURED (2026-12-18): the connector dies with the network and the phone
-# stayed unreachable until a human ran a command.  This loop is the answer:
-# every 60 s it checks that the connector lives and that the URL is there.
-PREFIX=/data/user/0/com.agy/files/usr
-URL_FILE=/data/user/0/com.agy/files/agy-bridge/tunnel_url
-LOG=/data/user/0/com.agy/files/agy-bridge/tunnel-watch.log
-while true; do
-  sleep 60
-  pid=$(pidof cloudflared 2>/dev/null | awk '{print $1}')
-  url=$(cat "$URL_FILE" 2>/dev/null)
-  if [ -z "$pid" ] || [ -z "$url" ]; then
-    echo "$(date -u +%FT%TZ) the connector is down: it is restarted" >>"$LOG" 2>/dev/null
-    HOME=/data/user/0/com.agy/files PREFIX="$PREFIX" LD_LIBRARY_PATH="$PREFIX/lib" \
-    PATH="$PREFIX/bin:/system/bin:/vendor/bin" "$PREFIX/bin/agy-bridge" start >/dev/null 2>&1
-  fi
-done
-"#;
 
 pub fn run(args: &[String]) -> i32 {
     // The PRIVILEGED tree of the root.  The bridge does NOT live in the
