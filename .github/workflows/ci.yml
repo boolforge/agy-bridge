@@ -78,10 +78,7 @@ jobs:
             LINKER="$WRAPPER"
           else
             LINKER="$RUNNER_TEMP/aarch64-linker"
-            cat > "$LINKER" <<EOL
-#!/bin/sh
-exec "$BIN/clang" --target=aarch64-linux-android21 "\$@"
-EOL
+            printf '#!/bin/sh\nexec "%s/clang" --target=aarch64-linux-android21 "$@"\n' "$BIN" > "$LINKER"
             chmod +x "$LINKER"
           fi
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
