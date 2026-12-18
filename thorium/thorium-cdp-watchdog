@@ -1,12 +1,21 @@
 #!/system/bin/sh
-# Thorium CDP watchdog: keeps the DevTools socket of Thorium alive.
+# Thorium CDP watchdog: keeps the DevTools socket of Thorium alive ONLY when
+# somebody is using it.
 #
-# WHY: the phone freezes the cached apps under memory pressure.  The bridge
-# (agy-bridged) is OOM-protected (oom_score_adj=-1000) but the Thorium browser
-# is NOT, so the browser dies and the DevTools socket @chrome_devtools_remote
-# disappears -- while the TCP proxy stays up and answers HTTP 503 forever.
-# This loop calls the controller (thorium-cdp-ctl heal), which restarts the
-# browser and blocks until the CDP answers again.
+# WHY (measured 2026-12-18 on the SM-G998B): the phone freezes the cached
+# apps under memory pressure.  The bridge (agy-bridged) is OOM-protected
+# (oom_score_adj=-1000) but the Thorium browser is NOT, so the browser dies
+# and the DevTools socket @chrome_devtools_remote disappears -- while the
+# TCP proxy stays up and answers HTTP 503 forever.  That is why this loop
+# exists.
+#
+# WHY IT IS LAZY NOW (the same measurement): the Thorium stack of that phone
+# is 12 processes, ~1 GB of RSS and a quarter of the CPU, and this loop
+# healed it every 30 s with NOBODY asking: the browser opened by itself, over
+# and over, and the phone paid for it in RAM and in battery.  So now the
+# browser is started by the proxy when a client arrives and stopped when the
+# last one leaves; this loop only heals when a client was seen recently
+# (the state file of the proxy says when the last one was).
 #
 # USAGE: thorium-cdp-watchdog {start|stop|status|run}
 # TO REMOVE IT: <prefix>/bin/thorium-cdp-watchdog stop
@@ -18,7 +27,10 @@ HOME_DIR="${HOME:-/data/user/0/com.agy/files}"
 CTL="$HERE/thorium-cdp-ctl"
 PID_FILE="${THORIUM_WATCHDOG_PID_FILE:-$HOME_DIR/agy-bridge/thorium-cdp-watchdog.pid}"
 LOG_FILE="${THORIUM_WATCHDOG_LOG_FILE:-$HOME_DIR/agy-bridge/thorium-cdp-watchdog.log}"
+STATE_FILE="${THORIUM_CDP_STATE_FILE:-$HOME_DIR/agy-bridge/thorium-cdp.state}"
 INTERVAL="${THORIUM_WATCHDOG_INTERVAL:-30}"
+# How long a client counts as "recent" (the CDP must stay alive for it).
+ACTIVE_WINDOW="${THORIUM_WATCHDOG_ACTIVE_WINDOW:-900}"
 
 export PREFIX="$PREFIX_DIR"
 export HOME="$HOME_DIR"
@@ -36,10 +48,31 @@ is_running() {
   [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
 }
 
+# The moment of the last client, or nothing.
+last_client_ts() {
+  [ -f "$STATE_FILE" ] || return 1
+  grep -o '"last_client_ts":[0-9]*' "$STATE_FILE" 2>/dev/null | head -1 | cut -d: -f2
+}
+
+client_recent() {
+  ts=$(last_client_ts)
+  [ -n "$ts" ] || return 1
+  now=$(date +%s)
+  [ $((now - ts)) -le "$ACTIVE_WINDOW" ]
+}
+
 do_heal() {
-  echo "$(date -u +%FT%TZ) the CDP is down: healing (browser + proxy)" >>"$LOG_FILE"
+  echo "$(date -u +%FT%TZ) the CDP is down and a client is active: healing (browser + proxy)" >>"$LOG_FILE"
   "$CTL" heal >>"$LOG_FILE" 2>&1
   echo "$(date -u +%FT%TZ) heal finished (rc=$?)" >>"$LOG_FILE"
+}
+
+# Nobody is using the CDP: the browser stays down (it is a gigabyte), and
+# only the door (the proxy, a few hundred kB) is kept open.
+keep_door_only() {
+  echo "$(date -u +%FT%TZ) no client in the last ${ACTIVE_WINDOW}s: the browser goes down" >>"$LOG_FILE"
+  "$CTL" stop-browser >>"$LOG_FILE" 2>&1
+  "$CTL" start >>"$LOG_FILE" 2>&1
 }
 
 case "${1:-run}" in
@@ -64,7 +97,17 @@ case "${1:-run}" in
     rm -f "$PID_FILE"
     ;;
   status)
-    is_running && echo "running (PID $(cat "$PID_FILE"))" || echo "stopped"
+    if is_running; then
+      ts=$(last_client_ts)
+      now=$(date +%s)
+      if [ -n "$ts" ] && [ $((now - ts)) -le "$ACTIVE_WINDOW" ]; then
+        echo "running (PID $(cat "$PID_FILE")), a client was active $((now - ts))s ago"
+      else
+        echo "running (PID $(cat "$PID_FILE")), no client active: the browser is lazy"
+      fi
+    else
+      echo "stopped"
+    fi
     ;;
   run)
     mkdir -p "$(dirname "$PID_FILE")" 2>/dev/null || true
@@ -72,7 +115,11 @@ case "${1:-run}" in
     while true; do
       sleep "$INTERVAL"
       if ! "$CTL" status >/dev/null 2>&1; then
-        do_heal
+        if client_recent; then
+          do_heal
+        else
+          keep_door_only
+        fi
       fi
     done
     ;;

@@ -54,6 +54,31 @@ LOG_FILE = os.environ.get("THORIUM_CDP_LOG_FILE", "/data/local/tmp/thorium-cdp-b
 # the proxy for it.  (And never use the DevTools port of the browser: it is
 # dynamic, it changes with every restart of Thorium.)
 BROWSER_ARGS = os.environ.get("THORIUM_BROWSER_ARGS", "--remote-debugging-port=9333")
+# THE BROWSER IS LAZY (measured 2026-12-18 on the SM-G998B): it starts when a
+# client asks for the CDP and it is stopped when the last client leaves.  The
+# eager mode (THORIUM_EAGER=1) is the old behavior: it opened the browser by
+# itself on every boot, with nobody asking, and it costs ~1 GB of RSS and a
+# quarter of the CPU of that phone.
+EAGER = os.environ.get("THORIUM_EAGER", "0") == "1"
+# The User-Agent of the health probes: the front door does not wake the
+# browser for them (the browser is lazy).
+PROBE_UA = os.environ.get("THORIUM_PROBE_UA", "agy-bridged")
+# This build IGNORES the "args" intent extra (measured), so the flags of the
+# browser go in the file that Chromium reads on Android.
+FLAGS_FILE = os.environ.get(
+    "THORIUM_BROWSER_FLAGS_FILE", "/data/local/tmp/chrome-command-line")
+# The lean set: two renderers, a small heap, no background network, no sync.
+BROWSER_FLAGS = os.environ.get(
+    "THORIUM_BROWSER_FLAGS",
+    "--renderer-process-limit=2 "
+    "--js-flags=--max-old-space-size=96 "
+    "--disable-background-networking "
+    "--disable-sync "
+    "--disable-default-apps "
+    "--no-first-run "
+    "--disable-features=Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion "
+    "--disk-cache-size=2097152 "
+    "--media-cache-size=1048576")
 # The bridge holds this lock while it installs itself: the controller must not
 # restart the browser during a deploy of the owner, or it would undo it.
 HOME_DIR = os.environ.get("HOME", "/data/user/0/com.agy/files")
@@ -153,10 +178,16 @@ def proxy_port_open():
 
 
 def proxy_version(timeout=3.0):
-    """Ask the TCP front door for /json/version.  Returns (ok, payload)."""
+    """Ask the TCP front door for /json/version.  Returns (ok, payload).
+
+    The User-Agent is the one of the health probes: the front door does not
+    wake the browser for a probe (the browser is lazy), so the probe reads
+    the state of the door and not the state of the browser.
+    """
     url = "http://127.0.0.1:%d/json/version" % PORT
+    req = urllib.request.Request(url, headers={"User-Agent": PROBE_UA})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
         return True, json.loads(body)
     except urllib.error.HTTPError as exc:
@@ -214,10 +245,28 @@ def start_proxy():
     return proc.pid
 
 
+def write_browser_flags():
+    """The flags of the browser: the lean set, so it does not eat a gigabyte.
+
+    The intent extra is ignored by this build (measured), so the flags go in
+    the file that Chromium reads on Android: /data/local/tmp/chrome-command-line.
+    """
+    if not BROWSER_FLAGS:
+        return
+    try:
+        with open(FLAGS_FILE, "w") as fh:
+            fh.write(BROWSER_FLAGS + "\n")
+        os.chmod(FLAGS_FILE, 0o644)
+        log("the browser flags are in %s" % FLAGS_FILE)
+    except OSError as exc:
+        log("the browser flags could not be written: %s" % exc)
+
+
 def start_browser(force=False):
     """Start Thorium.  The browser owns the DevTools socket."""
     if not force and browser_pid():
         return browser_pid()
+    write_browser_flags()
     cmd = [AM, "start", "-n", "%s/%s" % (PKG, ACTIVITY)]
     if BROWSER_ARGS:
         cmd += ["--es", "args", BROWSER_ARGS]
@@ -277,6 +326,24 @@ def deploy_in_flight():
 
 
 def cmd_start():
+    """Open the door of the CDP: the proxy, and NOTHING else by default.
+
+    LAZY (the default): the browser is not started here.  The proxy starts it
+    when a client arrives and stops it when the last client leaves.  The old
+    behavior (always start the browser) is THORIUM_EAGER=1: it opened the
+    browser by itself on every boot and it costs ~1 GB of RSS.
+    """
+    if deploy_in_flight():
+        log("a deploy of the bridge is in flight: the browser is left alone")
+        return 1
+    start_proxy()
+    if not EAGER:
+        log("cdp=door ready (lazy: the browser starts with the first client)")
+        return 0
+    return cmd_heal()
+
+
+def cmd_heal():
     """Make the CDP healthy: proxy first, then the browser (it owns the socket)."""
     if deploy_in_flight():
         log("a deploy of the bridge is in flight: the browser is left alone")
@@ -323,8 +390,10 @@ def cmd_stop_browser():
 
 def main(argv):
     action = argv[1] if len(argv) > 1 else "status"
-    if action in ("start", "heal"):
+    if action == "start":
         return cmd_start()
+    if action == "heal":
+        return cmd_heal()
     if action == "stop":
         return cmd_stop()
     if action == "restart":
@@ -342,6 +411,7 @@ def main(argv):
             log("cdp=DOWN (%s)" % detail)
         return 0 if ok else 1
     log("Usage: thorium-cdp-ctl {start|heal|stop|restart|status|stop-browser|wait}")
+    log("  start = the door (the browser is lazy); heal = the browser too")
     return 2
 
 
