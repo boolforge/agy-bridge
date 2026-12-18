@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build and smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build the Rust daemon (zero dependencies)
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: shell syntax
+        run: |
+          bash -n bin/agy-bridge
+          bash -n bin/thorium-cdp-watchdog
+          bash -n ci/owner-proof.sh
+          sh -n ci/phone-proof.sh
+
+      - name: python syntax
+        run: python3 -m py_compile bin/thorium-cdp-ctl bin/thorium-cdp-bridge
+
+      - name: node syntax
+        run: node --check gateway.mjs
+
+      - name: smoke test of the daemon
+        run: bash ci/smoke-test.sh
