@@ -22,12 +22,12 @@ jobs:
       - name: shell syntax
         run: |
           bash -n bin/agy-bridge
-          bash -n bin/thorium-cdp-watchdog
+          bash -n thorium/thorium-cdp-watchdog
           bash -n ci/owner-proof.sh
           sh -n ci/phone-proof.sh
 
       - name: python syntax
-        run: python3 -m py_compile bin/thorium-cdp-ctl bin/thorium-cdp-bridge
+        run: python3 -m py_compile thorium/thorium-cdp-ctl thorium/thorium-cdp-bridge
 
       - name: node syntax
         run: node --check gateway.mjs
