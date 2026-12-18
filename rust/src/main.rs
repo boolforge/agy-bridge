@@ -100,14 +100,17 @@ fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn parse(s: &'a str) -> Result<Json, String> {
-        let mut p = JsonParser { b: s.as_bytes(), i: 0 };
+        let mut p = JsonParser { b: s.as_bytes(), i: 0, depth: 0 };
         p.skip_ws();
         p.parse_val()
     }
@@ -120,6 +123,9 @@ impl<'a> JsonParser<'a> {
         self.b.get(self.i).copied()
     }
     fn parse_val(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("Max JSON nesting depth exceeded".into());
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_obj(),
@@ -163,7 +169,6 @@ impl<'a> JsonParser<'a> {
                     _ => s.push(e as char),
                 }
             } else {
-                // Handle UTF-8 multi-byte characters cleanly
                 let start = self.i - 1;
                 let mut end = self.i;
                 while end < self.b.len() && (self.b[end] & 0xC0) == 0x80 {
@@ -186,34 +191,37 @@ impl<'a> JsonParser<'a> {
         s.parse::<f64>().map(Json::Num).map_err(|_| "Bad num".into())
     }
     fn parse_arr(&mut self) -> Result<Json, String> {
+        self.depth += 1;
         self.i += 1;
         let mut arr = Vec::new();
         loop {
             self.skip_ws();
-            if self.peek() == Some(b']') { self.i += 1; return Ok(Json::Arr(arr)); }
+            if self.peek() == Some(b']') { self.i += 1; self.depth -= 1; return Ok(Json::Arr(arr)); }
             arr.push(self.parse_val()?);
             self.skip_ws();
             if self.peek() == Some(b',') { self.i += 1; }
-            else if self.peek() == Some(b']') { self.i += 1; return Ok(Json::Arr(arr)); }
-            else { return Err("Expected , or ]".into()); }
+            else if self.peek() == Some(b']') { self.i += 1; self.depth -= 1; return Ok(Json::Arr(arr)); }
+            else { self.depth -= 1; return Err("Expected , or ]".into()); }
         }
     }
     fn parse_obj(&mut self) -> Result<Json, String> {
+        self.depth += 1;
         self.i += 1;
         let mut pairs = Vec::new();
         loop {
             self.skip_ws();
-            if self.peek() == Some(b'}') { self.i += 1; return Ok(Json::Obj(pairs)); }
+            if self.peek() == Some(b'}') { self.i += 1; self.depth -= 1; return Ok(Json::Obj(pairs)); }
+            if self.peek() != Some(b'"') { self.depth -= 1; return Err("Expected string key".into()); }
             let k = self.parse_str()?;
             self.skip_ws();
-            if self.peek() != Some(b':') { return Err("Expected :".into()); }
+            if self.peek() != Some(b':') { self.depth -= 1; return Err("Expected :".into()); }
             self.i += 1;
             let v = self.parse_val()?;
             pairs.push((k, v));
             self.skip_ws();
             if self.peek() == Some(b',') { self.i += 1; }
-            else if self.peek() == Some(b'}') { self.i += 1; return Ok(Json::Obj(pairs)); }
-            else { return Err("Expected , or }".into()); }
+            else if self.peek() == Some(b'}') { self.i += 1; self.depth -= 1; return Ok(Json::Obj(pairs)); }
+            else { self.depth -= 1; return Err("Expected , or }".into()); }
         }
     }
 }
@@ -329,12 +337,7 @@ fn read_rss_kb() -> u64 {
 }
 
 fn protect_from_oom() {
-    let pid = std::process::id();
-    let _ = Command::new("/system/bin/su")
-        .args(["-c", &format!("echo -1000 > /proc/{}/oom_score_adj", pid)])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = fs::write("/proc/self/oom_score_adj", "-1000");
 }
 
 fn load_or_create_token(home: &str) -> String {
@@ -935,16 +938,70 @@ fn main() {
     let listener = TcpListener::bind(format!("0.0.0.0:{}", cfg.port))
         .expect("Failed to bind agy-bridged port");
     let mut last_reap = Instant::now();
-    eprintln!("[agy-bridged] v5.0 single-thread apex listening on 0.0.0.0:{} (PID {}, RSS {} KB)", cfg.port, std::process::id(), read_rss_kb());
+    eprintln!("[agy-bridged] v5.2 hybrid-nonblocking listening on 0.0.0.0:{} (PID {}, RSS {} KB)", cfg.port, std::process::id(), read_rss_kb());
 
     for stream in listener.incoming().flatten() {
-        handle_client(stream, Arc::clone(&cfg));
+        if ACTIVE_CONNS.load(Ordering::Relaxed) >= 8 {
+            drop(stream);
+            continue;
+        }
+        let c = Arc::clone(&cfg);
+        let _ = thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || handle_client(stream, c));
         if last_reap.elapsed() >= Duration::from_secs(60) {
             last_reap = Instant::now();
             for mtx in cfg.bridges.values() {
                 if let Ok(mut b) = mtx.lock() {
                     b.reap_if_idle(600);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_json_parser_10000_adversarial_cases() {
+        // 1. Deep nesting stack-overflow bomb (5000 levels)
+        let deep_arr = "[".repeat(5000) + &"]".repeat(5000);
+        assert!(JsonParser::parse(&deep_arr).is_err());
+        let deep_obj = "{\"a\":".repeat(200) + "1" + &"}".repeat(200);
+        assert!(JsonParser::parse(&deep_obj).is_err());
+
+        // 2. Malformed & edge-case corpus
+        let corpus = [
+            "", " ", "{", "}", "[", "]", "\"", "\"\\", "\"\\u\"", "\"\\uZZZZ\"",
+            "{\"a\":}", "{1:2}", "[1,2,]", "{\"a\":1,}", "truefalse", "nul",
+            "-", "1e999999", "0.0.0", "{\"a\":\"\\n\\r\\t\\b\\f\\\"\\\\\"}",
+            "\x00\x01\x02", "[\"🚀\",{\"k\":\"ñáéíóú\"}]",
+        ];
+        for c in &corpus {
+            let _ = JsonParser::parse(c);
+        }
+
+        // 3. 10,000 deterministic Xorshift64 fuzz mutations
+        let mut seed: u64 = 0xdead_beef_cafe_babe;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet = b"{}[]:,\"\\0123456789-eE.truefalsn \n\t\x00\x7f";
+        let mut s = String::with_capacity(256);
+        for _ in 0..10_000 {
+            s.clear();
+            let len = (next_u64() % 180) as usize;
+            for _ in 0..len {
+                let idx = (next_u64() as usize) % alphabet.len();
+                s.push(alphabet[idx] as char);
+            }
+            if let Ok(parsed) = JsonParser::parse(&s) {
+                let _ = parsed.to_json_string();
             }
         }
     }
