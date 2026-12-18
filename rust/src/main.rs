@@ -860,7 +860,7 @@ fn cdp_unix_connect() -> std::io::Result<UnixStream> {
 
 /// The lean flags of the browser.  This build IGNORES the "args" intent extra
 /// (measured), so they go in the file that Chromium reads on Android.
-const DEFAULT_BROWSER_FLAGS: &str = "--renderer-process-limit=2 --js-flags=--max-old-space-size=96 --disable-background-networking --disable-sync --disable-default-apps --no-first-run --disable-features=Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion --disk-cache-size=2097152 --media-cache-size=1048576";
+const DEFAULT_BROWSER_FLAGS: &str = "--remote-debugging-port=9333 --renderer-process-limit=2 --js-flags=--max-old-space-size=96 --disable-background-networking --disable-sync --disable-default-apps --no-first-run --disable-features=Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion --disk-cache-size=2097152 --media-cache-size=1048576";
 
 /// Start the browser of Thorium.  The daemon is root, so it can do it
 /// itself: the bridge does not need the controller (a python script of the

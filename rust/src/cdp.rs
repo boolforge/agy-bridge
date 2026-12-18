@@ -1,39 +1,41 @@
-//! The CDP client of the daemon: HTTP and WebSocket over the abstract socket
-//! of the browser, with NO dependencies (no python, no node, no library).
+//! The CDP client of the daemon: HTTP and WebSocket to the browser, with NO
+//! dependencies (no python, no node, no library).
 //!
-//! The socket of the DevTools belongs to the browser of Thorium
-//! (@chrome_devtools_remote).  The daemon talks to it directly, so the CDP of
-//! the bridge does not depend on the directory of the app.
+//! The daemon talks to the browser of Thorium directly, so the CDP of the
+//! bridge does not depend on the directory of the app.  The port is the one
+//! that the flags file turns on (the file that Chromium reads on Android).
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use std::net::TcpStream;
 use std::time::Duration;
 
-/// The name of the socket of the browser.
-fn socket_name() -> String {
-    std::env::var("THORIUM_CDP_SOCKET").unwrap_or_else(|_| "chrome_devtools_remote".to_string())
+/// The TCP port of the DevTools of the browser.  The abstract socket of
+/// Android (@chrome_devtools_remote) cannot be reached from Rust without
+/// the linux-only API of the standard library, so the browser is reached by
+/// its TCP port, which the flags file turns on (it is written in
+/// /data/local/tmp/chrome-command-line, the file that Chromium reads on
+/// Android).
+pub fn tcp_port() -> u16 {
+    std::env::var("THORIUM_CDP_TCP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9333)
 }
 
-/// Connect to the socket of the browser (None when it is not there).
-pub fn connect() -> Option<UnixStream> {
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::SocketAddr;
-    let name = socket_name();
-    let addr = match SocketAddr::from_abstract_name(name.as_bytes()) {
-        Ok(a) => a,
-        Err(_) => return None,
-    };
-    UnixStream::connect_addr(&addr).ok()
+/// Connect to the browser (None when it is not there).
+pub fn connect() -> Option<TcpStream> {
+    TcpStream::connect(("127.0.0.1", tcp_port())).ok()
 }
 
-/// True when the socket of the browser is there.
+/// True when the browser is serving its DevTools.
 pub fn socket_present() -> bool {
-    fs_contains_socket()
-}
-
-fn fs_contains_socket() -> bool {
+    if connect().is_some() {
+        return true;
+    }
+    // the abstract socket is still a good sign (it exists even when the TCP
+    // port was not opened)
     std::fs::read_to_string("/proc/net/unix")
-        .map(|s| s.contains(&socket_name()))
+        .map(|s| s.contains("chrome_devtools_remote"))
         .unwrap_or(false)
 }
 
@@ -116,8 +118,7 @@ fn random_bytes(n: usize) -> Vec<u8> {
 /// A WebSocket client (the RFC 6455 handshake and the frames), without any
 /// dependency: the handshake needs SHA-1 and base64, both written here.
 pub struct Ws {
-    stream: UnixStream,
-    buffer: Vec<u8>,
+    stream: TcpStream,
 }
 
 /// The handshake and the connection to a target of the browser.
@@ -125,7 +126,7 @@ impl Ws {
     pub fn open(path: &str) -> Result<Ws, String> {
         let mut stream = connect().ok_or_else(|| "the browser does not serve the DevTools socket".to_string())?;
         let key = base64(&random_bytes(16));
-        let host = "chrome_devtools_remote";
+        let host = format!("127.0.0.1:{}", tcp_port());
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
             path, host, key
@@ -163,7 +164,7 @@ impl Ws {
             return Err("the accept key does not match".to_string());
         }
         stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-        Ok(Ws { stream, buffer: Vec::new() })
+        Ok(Ws { stream })
     }
 
     /// Send a text frame (the client masks it, as the RFC says).
